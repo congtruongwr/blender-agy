@@ -264,7 +264,7 @@ def probe_blender_addons_dir(executable: Path) -> Path | None:
             if not isinstance(scripts, str):
                 return None
             cleaned = scripts.strip()
-            if not cleaned:
+            if not cleaned or "\x00" in cleaned:
                 return None
             scripts_path = Path(cleaned)
             if not scripts_path.is_absolute():
@@ -287,14 +287,14 @@ def detect_env_warnings(
     warnings: list[str] = []
 
     if sys_name == "Linux" and (
-        bool(environ.get("WSL_DISTRO_NAME"))
-        or bool(environ.get("WSL_INTEROP"))
+        bool((environ.get("WSL_DISTRO_NAME") or "").strip())
+        or bool((environ.get("WSL_INTEROP") or "").strip())
         or "microsoft" in rel.lower()
     ):
         warnings.append(
             "WSL detected: Antigravity Desktop on Windows reads "
-            r"%USERPROFILE%\.gemini\config\plugins\blender-studio, not WSL's home directory. "
-            "Run from Windows PowerShell or pass `--plugin-dir`."
+            r"%USERPROFILE%\.gemini\config\plugins\blender-studio and cannot execute WSL paths. "
+            "Run this command from Windows PowerShell instead."
         )
 
     if sys_name != "Windows":
@@ -303,10 +303,15 @@ def detect_env_warnings(
             effective_uid = geteuid() if callable(geteuid) else -1
         else:
             effective_uid = euid
-        if effective_uid == 0 or bool(environ.get("SUDO_USER")):
+        if effective_uid == 0:
             warnings.append(
                 "Running as root/sudo: plugin and Blender addons will be written to root's home "
                 "instead of your user account. Re-run without `sudo`."
+            )
+        elif bool((environ.get("SUDO_USER") or "").strip()):
+            warnings.append(
+                "SUDO_USER detected: verify that plugin and Blender addons are being written "
+                "to your intended user account rather than another user via `sudo`."
             )
 
     return warnings

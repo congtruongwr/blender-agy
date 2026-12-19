@@ -48,8 +48,8 @@ update-blender-agy
 
 ### Notes for Custom / Non-Standard Environments
 
-- **Portable, Snap, Flatpak & `BLENDER_USER_CONFIG`:** `update-blender-agy` probes Blender directly via `bpy.utils.user_resource("SCRIPTS")` so addons install into the directory Blender actually loads (falling back to OS defaults if probing fails). For portable/custom layouts, older-version pruning is skipped automatically for safety.
-- **WSL:** Run from Windows PowerShell so Antigravity Desktop on Windows sees `%USERPROFILE%\.gemini\config\plugins\blender-studio` (or pass `--plugin-dir`).
+- **Portable, Snap, Flatpak & `BLENDER_USER_SCRIPTS` / `BLENDER_USER_RESOURCES`:** `update-blender-agy` probes Blender directly via `bpy.utils.user_resource("SCRIPTS")` so addons install into the directory Blender actually loads (falling back to OS defaults if probing fails). If probing fails, a custom override env var is set, or a portable/custom layout is detected, older-version pruning is skipped automatically for safety. Note that probing briefly launches Blender in `--background --factory-startup` mode even during `--dry-run` (read-only).
+- **WSL:** Run from Windows PowerShell so Antigravity Desktop on Windows sees `%USERPROFILE%\.gemini\config\plugins\blender-studio` and gets a Windows `uvx` path in `mcp_config.json`.
 - **Avoid `sudo`:** Run as your normal user account so the plugin and Blender addons are not written into `/root` or `/var/root`.
 
 ## What One Run Does
@@ -60,7 +60,7 @@ update-blender-agy
 4. **Enables `blender_mcp` headlessly** when Blender is closed.
 5. **Updates & atomically syncs 30 skills** (`28` from `EL4CTEO/blender-skills` + `2` curated from `arjun988/blender-skills`) with escaping-symlink checks and rollback protection.
 6. **Bootstraps/refreshes the Antigravity plugin shell** at `~/.gemini/config/plugins/blender-studio` (`plugin.json`, dynamic `mcp_config.json` with this device's `uvx` path, `rules/AGENTS.md`, `README.md`, `assets/logo.svg`).
-7. **Validates strictly** via `agy plugin validate --strict` and verifies `run_in_blender.py --which` and `--list`.
+7. **Validates strictly** via `agy plugin validate --strict` (auto-skips with a warning if `agy` is missing unless `--require-validate` is set) and verifies `run_in_blender.py --which` and `--list`.
 
 ## Development
 

@@ -335,6 +335,16 @@ def test_run_update_preflight_fails_before_touching_disk(tmp_path: Path) -> None
 
 def test_derive_support_dir_handles_standard_snap_and_portable_layouts(tmp_path: Path) -> None:
     fallback = tmp_path / "fallback"
+    empty_env: dict[str, str] = {}
+
+    # Exact fallback match is safe to prune
+    fallback_addons = fallback / "5.3" / "scripts" / "addons"
+    assert updater.derive_support_dir(fallback_addons, "5.3", fallback, env=empty_env) == (
+        fallback,
+        True,
+    )
+
+    # Snap / XDG `.config/blender` layout is safe to prune
     snap_addons = (
         tmp_path
         / "snap"
@@ -346,16 +356,54 @@ def test_derive_support_dir_handles_standard_snap_and_portable_layouts(tmp_path:
         / "scripts"
         / "addons"
     )
-    assert updater.derive_support_dir(snap_addons, "5.3", fallback) == (
+    assert updater.derive_support_dir(snap_addons, "5.3", fallback, env=empty_env) == (
         snap_addons.parent.parent.parent,
         True,
     )
 
+    # Flatpak layout is safe to prune
+    flatpak_addons = (
+        tmp_path
+        / ".var"
+        / "app"
+        / "org.blender.Blender"
+        / "config"
+        / "blender"
+        / "5.3"
+        / "scripts"
+        / "addons"
+    )
+    assert updater.derive_support_dir(flatpak_addons, "5.3", fallback, env=empty_env) == (
+        flatpak_addons.parent.parent.parent,
+        True,
+    )
+
+    # Arbitrary non-Blender directory matching .../5.3/scripts/addons MUST NOT be pruned (C1)
+    arbitrary_addons = tmp_path / "srv" / "studio" / "5.3" / "scripts" / "addons"
+    assert updater.derive_support_dir(arbitrary_addons, "5.3", fallback, env=empty_env) == (
+        fallback,
+        False,
+    )
+
+    # Env override BLENDER_USER_SCRIPTS / BLENDER_USER_RESOURCES disables pruning (C1)
+    assert updater.derive_support_dir(
+        fallback_addons, "5.3", fallback, env={"BLENDER_USER_SCRIPTS": str(tmp_path / "custom")}
+    ) == (fallback, False)
+    assert updater.derive_support_dir(
+        fallback_addons, "5.3", fallback, env={"BLENDER_USER_RESOURCES": str(tmp_path / "res")}
+    ) == (fallback, False)
+
     portable_addons = tmp_path / "blender_portable" / "portable" / "scripts" / "addons"
-    assert updater.derive_support_dir(portable_addons, "5.3", fallback) == (fallback, False)
+    assert updater.derive_support_dir(portable_addons, "5.3", fallback, env=empty_env) == (
+        fallback,
+        False,
+    )
 
     custom_addons = tmp_path / "custom_scripts" / "my_addons"
-    assert updater.derive_support_dir(custom_addons, "5.3", fallback) == (fallback, False)
+    assert updater.derive_support_dir(custom_addons, "5.3", fallback, env=empty_env) == (
+        fallback,
+        False,
+    )
 
 
 def test_run_update_uses_probed_addons_dir_and_skips_prune_for_portable(
@@ -386,6 +434,7 @@ def test_run_update_uses_probed_addons_dir_and_skips_prune_for_portable(
         version_probe=lambda _p: (5, 3, 1),
         addons_dir_probe=lambda _p: portable_addons,
         is_blender_running=lambda: False,
+        env_warnings=list,
         run_cmd=fake_run,
     )
     assert rc == 0
@@ -427,6 +476,7 @@ def test_run_update_auto_skips_validation_when_agy_missing_unless_required(
         version_probe=lambda _p: (5, 3, 1),
         addons_dir_probe=lambda _p: None,
         is_blender_running=lambda: False,
+        env_warnings=list,
         run_cmd=fake_run,
     )
     assert rc == 0
@@ -434,6 +484,10 @@ def test_run_update_auto_skips_validation_when_agy_missing_unless_required(
     assert (plugin / "plugin.json").is_file()
     out = capsys.readouterr().out
     assert "WARNING: agy CLI not found" in out
+
+    # Probe failure must warn and MUST NOT prune older config dirs
+    assert (tmp_path / "support" / "5.2").is_dir()
+    assert "Could not probe Blender's active scripts dir" in out
 
     # With require_validate=True, fails closed before touching disk
     cfg2, support2, _, _, _, plugin2 = _build_env(tmp_path / "req")
@@ -444,6 +498,7 @@ def test_run_update_auto_skips_validation_when_agy_missing_unless_required(
         dry_run=False,
         version_probe=lambda _p: (5, 3, 1),
         addons_dir_probe=lambda _p: None,
+        env_warnings=list,
     )
     assert rc2 != 0
     assert (support2 / "5.2").is_dir()
@@ -515,12 +570,16 @@ def test_run_update_live_happy_path_handles_stderr_noise_and_rechecks_running(
             return CmdResult(0, '{"ok": true, "tools": {"qa_check": "x"}}\n', "stderr noise\n")
         return CmdResult(0, "abc1234\n")
 
-    with mock.patch.dict(os.environ, {"BLENDER_USER_ADDONS": "/tmp/hijack"}):
+    with mock.patch.dict(os.environ, {"BLENDER_USER_ADDONS": "/tmp/hijack"}, clear=False):
+        os.environ.pop("BLENDER_USER_SCRIPTS", None)
+        os.environ.pop("BLENDER_USER_RESOURCES", None)
         rc = updater.run_update(
             cfg,
             dry_run=False,
             version_probe=lambda _p: (5, 3, 1),
+            addons_dir_probe=lambda _p: support / "5.3" / "scripts" / "addons",
             is_blender_running=lambda: False,
+            env_warnings=list,
             run_cmd=fake_run,
         )
 
@@ -568,7 +627,9 @@ def test_run_update_keep_old_blender_flag_preserves_old_dirs(tmp_path: Path) -> 
         cfg,
         dry_run=False,
         version_probe=lambda _p: (5, 3, 1),
+        addons_dir_probe=lambda _p: None,
         is_blender_running=lambda: False,
+        env_warnings=list,
         run_cmd=fake_run,
     )
     assert rc == 0
@@ -596,7 +657,9 @@ def test_run_update_preserves_skills_when_arjun_fetch_fails(tmp_path: Path) -> N
         cfg,
         dry_run=False,
         version_probe=lambda _p: (5, 3, 1),
+        addons_dir_probe=lambda _p: None,
         is_blender_running=lambda: False,
+        env_warnings=list,
         run_cmd=fake_run,
     )
     assert rc != 0
@@ -636,7 +699,9 @@ def test_run_update_fresh_clone_when_repos_missing(tmp_path: Path) -> None:
         cfg,
         dry_run=False,
         version_probe=lambda _p: (5, 3, 1),
+        addons_dir_probe=lambda _p: None,
         is_blender_running=lambda: False,
+        env_warnings=list,
         run_cmd=fake_run,
     )
     assert rc == 0
@@ -656,7 +721,9 @@ def test_run_update_dry_run_executes_zero_mutating_commands(tmp_path: Path) -> N
         cfg,
         dry_run=True,
         version_probe=lambda _p: (5, 3, 1),
+        addons_dir_probe=lambda _p: None,
         is_blender_running=lambda: False,
+        env_warnings=list,
         run_cmd=lambda cmd, **k: called_cmds.append([str(c) for c in cmd]) or CmdResult(0, "ok"),
     )
     assert rc == 0
@@ -676,7 +743,9 @@ def test_run_update_does_not_prune_old_versions_when_install_fails_or_missing_ad
         cfg,
         dry_run=False,
         version_probe=lambda _p: (5, 3, 1),
+        addons_dir_probe=lambda _p: support / "5.3" / "scripts" / "addons",
         is_blender_running=lambda: False,
+        env_warnings=list,
         run_cmd=lambda cmd, **k: (
             CmdResult(1, "", "network error")
             if "install-addon" in [str(c) for c in cmd]
@@ -690,7 +759,9 @@ def test_run_update_does_not_prune_old_versions_when_install_fails_or_missing_ad
         cfg,
         dry_run=False,
         version_probe=lambda _p: (5, 3, 1),
+        addons_dir_probe=lambda _p: support / "5.3" / "scripts" / "addons",
         is_blender_running=lambda: False,
+        env_warnings=list,
         run_cmd=lambda cmd, **k: CmdResult(0, "ok"),
     )
     assert rc2 != 0
@@ -719,7 +790,9 @@ def test_run_update_skips_pruning_and_headless_enable_when_blender_running(tmp_p
         cfg,
         dry_run=False,
         version_probe=lambda _p: (5, 3, 1),
+        addons_dir_probe=lambda _p: support / "5.3" / "scripts" / "addons",
         is_blender_running=lambda: True,
+        env_warnings=list,
         run_cmd=fake_run,
     )
     assert rc == 0
@@ -747,7 +820,9 @@ def test_run_update_fails_on_empty_which_output(tmp_path: Path) -> None:
         cfg,
         dry_run=False,
         version_probe=lambda _p: (5, 3, 1),
+        addons_dir_probe=lambda _p: None,
         is_blender_running=lambda: False,
+        env_warnings=list,
         run_cmd=fake_run,
     )
     assert rc != 0
@@ -805,7 +880,9 @@ def test_run_update_no_arjun_and_skip_validate(tmp_path: Path) -> None:
         cfg,
         dry_run=False,
         version_probe=lambda _p: (5, 3, 1),
+        addons_dir_probe=lambda _p: None,
         is_blender_running=lambda: False,
+        env_warnings=list,
         run_cmd=fake_run,
     )
     assert rc == 0
@@ -815,7 +892,9 @@ def test_run_update_no_arjun_and_skip_validate(tmp_path: Path) -> None:
     assert not (plugin / "skills" / "blender-reference-match").exists()
 
 
-def test_cli_parses_flags_and_forwards_to_run_update(tmp_path: Path) -> None:
+def test_cli_parses_flags_and_forwards_to_run_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     parser = cli.build_parser()
     defaults = parser.parse_args([])
     assert defaults.dry_run is False
@@ -830,7 +909,23 @@ def test_cli_parses_flags_and_forwards_to_run_update(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         parser.parse_args(["--skip-validate", "--require-validate"])
 
-    custom_blender = tmp_path / "custom" / "blender"
+    # Empty, whitespace, root, or regular-file overrides MUST be rejected
+    existing_file = tmp_path / "not_a_dir.txt"
+    existing_file.write_text("x", encoding="utf-8")
+    root_dir = Path(tmp_path.anchor)
+    for bad_args in (
+        ["--plugin-dir", ""],
+        ["--plugin-dir", "   "],
+        ["--plugin-dir", str(existing_file)],
+        ["--plugin-dir", str(root_dir)],
+        ["--blender-exe", ""],
+        ["--blender-exe", "   "],
+    ):
+        with pytest.raises(SystemExit):
+            cli.main(bad_args)
+
+    # Relative `./blender` MUST resolve to an absolute path in CWD (never bare `blender`)
+    monkeypatch.chdir(tmp_path)
     custom_plugin = tmp_path / "custom-plugin"
     with mock.patch("blender_agy.cli.run_update", return_value=0) as run_mock:
         rc = cli.main(
@@ -840,7 +935,7 @@ def test_cli_parses_flags_and_forwards_to_run_update(tmp_path: Path) -> None:
                 "--no-arjun",
                 "--require-validate",
                 "--blender-exe",
-                str(custom_blender),
+                "./blender",
                 "--plugin-dir",
                 str(custom_plugin),
             ]
@@ -852,5 +947,6 @@ def test_cli_parses_flags_and_forwards_to_run_update(tmp_path: Path) -> None:
     assert cfg.include_arjun is False
     assert cfg.skip_validate is False
     assert cfg.require_validate is True
-    assert cfg.blender_candidates == [custom_blender]
+    assert cfg.blender_candidates == [tmp_path / "blender"]
+    assert cfg.blender_candidates[0].is_absolute()
     assert cfg.plugin_dir == custom_plugin

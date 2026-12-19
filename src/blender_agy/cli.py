@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
-from pathlib import Path
 
 from blender_agy import __version__
 from blender_agy.updater import UpdateConfig, run_update
@@ -41,13 +40,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--blender-exe",
-        type=Path,
+        type=str,
         default=None,
         help="Explicit Blender executable path (overrides auto-discovery).",
     )
     parser.add_argument(
         "--plugin-dir",
-        type=Path,
+        type=str,
         default=None,
         help="Explicit Antigravity blender-studio plugin directory.",
     )
@@ -66,15 +65,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    cfg = UpdateConfig.default(
-        prune_old_blender=not args.keep_old_blender,
-        include_arjun=not args.no_arjun,
-        skip_validate=args.skip_validate,
-        require_validate=args.require_validate,
-        blender_exe=args.blender_exe,
-        plugin_dir=args.plugin_dir,
-    )
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        cfg = UpdateConfig.default(
+            prune_old_blender=not args.keep_old_blender,
+            include_arjun=not args.no_arjun,
+            skip_validate=args.skip_validate,
+            require_validate=args.require_validate,
+            blender_exe=args.blender_exe,
+            plugin_dir=args.plugin_dir,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     return run_update(cfg, dry_run=args.dry_run)
 
 

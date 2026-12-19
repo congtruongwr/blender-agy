@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -107,13 +108,11 @@ def test_probe_blender_addons_dir_parses_marker_strips_user_addons_and_falls_bac
     def fake_ok(cmd, capture_output, text, errors, timeout, env):
         seen_cmd[:] = list(cmd)
         seen_env.update(env)
+        marker = json.dumps({"scripts": str(scripts_dir)})
         return subprocess.CompletedProcess(
             cmd,
             0,
-            stdout=(
-                "noise line\n"
-                f'BLENDER_AGY_SCRIPTS {{"scripts": {scripts_dir.as_posix()!r}}}\n'.replace("'", '"')
-            ),
+            stdout=f"noise line\nBLENDER_AGY_SCRIPTS {marker}\n",
             stderr="stderr warning noise\n",
         )
 
@@ -129,41 +128,45 @@ def test_probe_blender_addons_dir_parses_marker_strips_user_addons_and_falls_bac
     assert "--python-exit-code" in seen_cmd
     assert "BLENDER_USER_ADDONS" not in seen_env
 
+    # Failure / invalid marker variants -> None
+    bad_stdout_cases = (
+        json.dumps({"scripts": "relative/scripts"}),
+        json.dumps({"scripts": ""}),
+        json.dumps({"scripts": "   "}),
+        json.dumps({"scripts": None}),
+        json.dumps({"scripts": str(scripts_dir) + "\x00bad"}),
+        json.dumps(["not", "a", "dict"]),
+        "{bad",
+    )
+    for bad_payload in bad_stdout_cases:
+        with mock.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                [], 0, stdout=f"BLENDER_AGY_SCRIPTS {bad_payload}\n"
+            ),
+        ):
+            assert pe.probe_blender_addons_dir(exe) is None
+
+    # Exit 0 with no marker line -> None
+    with mock.patch(
+        "subprocess.run",
+        return_value=subprocess.CompletedProcess([], 0, stdout="Blender 5.3.1\n"),
+    ):
+        assert pe.probe_blender_addons_dir(exe) is None
+
     # Non-zero exit code -> None
+    valid_marker = json.dumps({"scripts": str(scripts_dir)})
     with mock.patch(
         "subprocess.run",
         return_value=subprocess.CompletedProcess(
-            [], 1, stdout='BLENDER_AGY_SCRIPTS {"scripts": "' + scripts_dir.as_posix() + '"}\n'
+            [], 1, stdout=f"BLENDER_AGY_SCRIPTS {valid_marker}\n"
         ),
     ):
         assert pe.probe_blender_addons_dir(exe) is None
 
-    # Relative path -> None
-    with mock.patch(
-        "subprocess.run",
-        return_value=subprocess.CompletedProcess(
-            [], 0, stdout='BLENDER_AGY_SCRIPTS {"scripts": "relative/scripts"}\n'
-        ),
-    ):
+    # TimeoutExpired & OSError -> None
+    with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("blender", 30)):
         assert pe.probe_blender_addons_dir(exe) is None
-
-    # Empty path -> None
-    with mock.patch(
-        "subprocess.run",
-        return_value=subprocess.CompletedProcess(
-            [], 0, stdout='BLENDER_AGY_SCRIPTS {"scripts": ""}\n'
-        ),
-    ):
-        assert pe.probe_blender_addons_dir(exe) is None
-
-    # Malformed JSON -> None
-    with mock.patch(
-        "subprocess.run",
-        return_value=subprocess.CompletedProcess([], 0, stdout="BLENDER_AGY_SCRIPTS {bad\n"),
-    ):
-        assert pe.probe_blender_addons_dir(exe) is None
-
-    # OSError -> None
     with mock.patch("subprocess.run", side_effect=OSError("missing blender")):
         assert pe.probe_blender_addons_dir(exe) is None
 
@@ -189,7 +192,8 @@ def test_detect_env_warnings_flags_wsl_and_root_sudo() -> None:
     sudo_warnings = pe.detect_env_warnings(
         system="Darwin", release="24.0.0", env={"SUDO_USER": "alice"}, euid=501
     )
-    assert any("sudo" in w.lower() or "root" in w.lower() for w in sudo_warnings)
+    assert any("sudo_user" in w.lower() for w in sudo_warnings)
+    assert not any("root's home" in w.lower() for w in sudo_warnings)
 
 
 def test_discover_blender_candidates_respects_env_whitespace_and_deduplicates(

@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
@@ -82,6 +82,26 @@ class CmdResult(NamedTuple):
 RunCmd = Callable[..., CmdResult]
 
 
+def _normalize_override_path(
+    raw: str | Path,
+    flag_name: str,
+    *,
+    forbid_root_or_file: bool = False,
+) -> Path:
+    text = str(raw).strip()
+    if not text:
+        raise ValueError(f"{flag_name} must not be empty or whitespace.")
+    if "\x00" in text:
+        raise ValueError(f"{flag_name} must not contain NUL bytes.")
+    normalized = Path(os.path.abspath(str(Path(text).expanduser())))
+    if forbid_root_or_file:
+        if normalized.parent == normalized:
+            raise ValueError(f"{flag_name} must not point to a filesystem root: {normalized}")
+        if normalized.exists() and normalized.is_file():
+            raise ValueError(f"{flag_name} points to an existing regular file: {normalized}")
+    return normalized
+
+
 @dataclass
 class UpdateConfig:
     blender_support_dir: Path
@@ -106,17 +126,19 @@ class UpdateConfig:
         include_arjun: bool = True,
         skip_validate: bool = False,
         require_validate: bool = False,
-        blender_exe: Path | None = None,
-        plugin_dir: Path | None = None,
+        blender_exe: str | Path | None = None,
+        plugin_dir: str | Path | None = None,
     ) -> UpdateConfig:
         data_dir = default_data_dir()
         candidates = (
-            [Path(blender_exe).expanduser()]
+            [_normalize_override_path(blender_exe, "--blender-exe")]
             if blender_exe is not None
             else discover_blender_candidates()
         )
         resolved_plugin_dir = (
-            Path(plugin_dir).expanduser() if plugin_dir is not None else default_plugin_dir()
+            _normalize_override_path(plugin_dir, "--plugin-dir", forbid_root_or_file=True)
+            if plugin_dir is not None
+            else default_plugin_dir()
         )
         return cls(
             blender_support_dir=default_blender_support_dir(),
@@ -393,29 +415,59 @@ def _pull_or_clone_repo(
     return True, sha
 
 
+def _is_recognized_support_root(support_dir: Path, fallback: Path) -> bool:
+    norm_support = os.path.normcase(os.path.abspath(str(support_dir)))
+    norm_fallback = os.path.normcase(os.path.abspath(str(fallback)))
+    if norm_support == norm_fallback:
+        return True
+    parts = [p.lower() for p in support_dir.parts]
+    if len(parts) >= 2 and parts[-2:] == [".config", "blender"]:
+        return True
+    return len(parts) >= 5 and parts[-5:] == [
+        ".var",
+        "app",
+        "org.blender.blender",
+        "config",
+        "blender",
+    ]
+
+
 def derive_support_dir(
     addons_dir: Path,
     expected_ver_dir: str,
     fallback: Path,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[Path, bool]:
-    """Return `(support_dir, can_prune)` inferred from a Blender scripts/addons path."""
+    """Return `(support_dir, can_prune)` inferred from a probed Blender scripts/addons path.
+
+    Refuses to enable pruning when `BLENDER_USER_SCRIPTS`/`BLENDER_USER_RESOURCES` is set or when
+    the inferred parent is not `fallback` or a recognized standard/Snap/Flatpak support root.
+    """
+    environ = os.environ if env is None else env
+    if (environ.get("BLENDER_USER_SCRIPTS") or "").strip() or (
+        environ.get("BLENDER_USER_RESOURCES") or ""
+    ).strip():
+        return fallback, False
     if (
         addons_dir.name == "addons"
         and addons_dir.parent.name == "scripts"
         and addons_dir.parent.parent.name == expected_ver_dir
     ):
-        return addons_dir.parent.parent.parent, True
+        support_dir = addons_dir.parent.parent.parent
+        if _is_recognized_support_root(support_dir, fallback):
+            return support_dir, True
     return fallback, False
 
 
 def _preflight_tools(cfg: UpdateConfig) -> tuple[Path, Path, Path | None] | str:
     if cfg.uvx_bin is None:
-        return "ERROR: `uvx` not found on PATH or ~/.local/bin. Install uv first."
+        return "ERROR: `uvx` not found on PATH, ~/.local/bin, or ~/.cargo/bin. Install uv first."
     if cfg.git_bin is None:
         return "ERROR: `git` not found on PATH. Install git first."
     if cfg.require_validate and cfg.agy_bin is None:
         return (
-            "ERROR: `agy` CLI not found on PATH or ~/.local/bin "
+            "ERROR: `agy` CLI not found on PATH, ~/.local/bin, or ~/.cargo/bin "
             "(--require-validate was specified). Install Antigravity CLI first."
         )
     return cfg.uvx_bin, cfg.git_bin, cfg.agy_bin
@@ -458,13 +510,22 @@ def run_update(
     if probed_addons is not None:
         addons_dir = probed_addons
         addons_source = " (probed from Blender)"
+        effective_support_dir, can_prune = derive_support_dir(
+            addons_dir, ver_dir, cfg.blender_support_dir
+        )
+        prune_skip_reason = "Portable/custom Blender scripts layout detected"
     else:
         addons_dir = cfg.blender_support_dir / ver_dir / "scripts" / "addons"
-        addons_source = ""
-    effective_support_dir, can_prune = derive_support_dir(
-        addons_dir, ver_dir, cfg.blender_support_dir
-    )
+        addons_source = " (default fallback)"
+        effective_support_dir = cfg.blender_support_dir
+        can_prune = False
+        prune_skip_reason = "Could not probe Blender's active scripts dir"
     print(f"1. Newest Blender: {major}.{minor}.{patch} ({blender_exe}){addons_source}")
+    if probed_addons is None:
+        print(
+            "   WARNING: Could not probe Blender's active scripts dir; falling back to default OS "
+            "addons path and skipping older version pruning."
+        )
 
     # 2. Refresh mcp-for-blender & install addon into newest Blender FIRST
     mcp_env = {
@@ -537,7 +598,7 @@ def run_update(
     if not cfg.prune_old_blender:
         print("3. Preserving older Blender config dirs (--keep-old-blender).")
     elif not can_prune:
-        print("3. Portable/custom Blender scripts layout detected; skipping older version pruning.")
+        print(f"3. {prune_skip_reason}; skipping older version pruning.")
     elif dry_run:
         old_dirs = prune_old_blender_versions(effective_support_dir, (major, minor), dry_run=True)
         if running and old_dirs:
@@ -724,7 +785,11 @@ def run_update(
 
     res_which = run_cmd([sys.executable, str(runner), "--which"])
     if res_which.returncode != 0:
-        print(f"ERROR: Headless runner `--which` failed:\n{res_which.combined}", file=sys.stderr)
+        print(
+            f"ERROR: Headless runner `--which` failed (set BLENDER_EXE={blender_exe} if using a "
+            f"portable/custom Blender):\n{res_which.combined}",
+            file=sys.stderr,
+        )
         return 1
     resolved_which = res_which.stdout.strip()
     if not resolved_which:
