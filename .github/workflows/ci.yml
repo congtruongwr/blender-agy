@@ -32,3 +32,6 @@ jobs:
       - run: uv sync --group test --python ${{ matrix.python-version }}
       - run: uv run --python ${{ matrix.python-version }} pytest
       - run: uv build
+      - name: Verify bundled assets inside built wheel
+        run: |
+          uv run --python ${{ matrix.python-version }} python -c "import glob, zipfile; whl = glob.glob('dist/*.whl')[0]; z = zipfile.ZipFile(whl); assert any(n.endswith('blender_agy/assets/logo.svg') for n in z.namelist()), z.namelist()"

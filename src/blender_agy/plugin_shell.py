@@ -16,7 +16,7 @@ DEFAULT_BLENDER_PORT = "9876"
 
 
 def load_bundled_logo() -> str:
-    return resources.files("blender_agy").joinpath("assets/logo.svg").read_text(encoding="utf-8")
+    return resources.files("blender_agy").joinpath("assets", "logo.svg").read_text(encoding="utf-8")
 
 
 def render_plugin_manifest(*, include_arjun: bool = True) -> str:

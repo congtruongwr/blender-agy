@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -11,10 +12,13 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 from blender_agy.curated import (
     ARJUN_SKILLS_REPO_URL,
     compile_curated_skills,
+    is_reparse_or_symlink,
+    validate_arjun_repo,
     validate_no_escaping_symlinks,
 )
 from blender_agy.platform_env import (
@@ -62,7 +66,18 @@ except Exception as exc:
 print("BLENDER_AGY_ENABLE " + json.dumps(result))
 """.strip()
 
-RunCmd = Callable[..., tuple[int, str]]
+
+class CmdResult(NamedTuple):
+    returncode: int
+    stdout: str
+    stderr: str = ""
+
+    @property
+    def combined(self) -> str:
+        return "\n".join(part for part in (self.stdout.strip(), self.stderr.strip()) if part)
+
+
+RunCmd = Callable[..., CmdResult]
 
 
 @dataclass
@@ -71,8 +86,9 @@ class UpdateConfig:
     skills_repo_dir: Path
     arjun_repo_dir: Path
     plugin_dir: Path
-    uvx_bin: Path
-    agy_bin: Path
+    uvx_bin: Path | None
+    agy_bin: Path | None
+    git_bin: Path | None = None
     blender_candidates: list[Path] = field(default_factory=discover_blender_candidates)
     python_pin: str = PYTHON_PIN
     prune_old_blender: bool = True
@@ -95,6 +111,7 @@ class UpdateConfig:
             plugin_dir=default_plugin_dir(),
             uvx_bin=resolve_executable("uvx"),
             agy_bin=resolve_executable("agy"),
+            git_bin=resolve_executable("git"),
             prune_old_blender=prune_old_blender,
             include_arjun=include_arjun,
             skip_validate=skip_validate,
@@ -105,7 +122,7 @@ def default_run_cmd(
     cmd: Sequence[str],
     env: dict[str, str] | None = None,
     cwd: Path | None = None,
-) -> tuple[int, str]:
+) -> CmdResult:
     try:
         proc = subprocess.run(
             list(cmd),
@@ -117,9 +134,8 @@ def default_run_cmd(
             timeout=300,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return 1, str(exc)
-    combined = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
-    return proc.returncode, combined
+        return CmdResult(1, "", str(exc))
+    return CmdResult(proc.returncode, proc.stdout, proc.stderr)
 
 
 def prune_old_blender_versions(
@@ -131,7 +147,7 @@ def prune_old_blender_versions(
         return []
     targets: list[Path] = []
     for entry in sorted(blender_support_dir.iterdir()):
-        if not entry.is_dir() or entry.is_symlink():
+        if not entry.is_dir() or is_reparse_or_symlink(entry):
             continue
         match = _DIR_VER_RE.match(entry.name)
         if not match:
@@ -146,14 +162,15 @@ def prune_old_blender_versions(
 
 
 def _is_mcp_addon_backup(path: Path) -> bool:
-    if path.is_symlink() or not path.is_file():
+    if is_reparse_or_symlink(path) or not path.is_file():
         return False
     if path.name == "blender_mcp.py.bak":
         return True
     if not path.name.endswith(".py.bak"):
         return False
     try:
-        head = path.read_text(encoding="utf-8", errors="ignore")[:4096]
+        with path.open("r", encoding="utf-8", errors="ignore") as fh:
+            head = fh.read(4096)
     except OSError:
         return False
     return _MCP_ADDON_NAME_RE.search(head) is not None
@@ -163,7 +180,11 @@ def clean_addon_backups(addons_dir: Path, dry_run: bool = False) -> list[Path]:
     if not addons_dir.is_dir():
         return []
     addon_file = addons_dir / "blender_mcp.py"
-    if addon_file.is_symlink() or not addon_file.is_file() or addon_file.stat().st_size == 0:
+    if (
+        is_reparse_or_symlink(addon_file)
+        or not addon_file.is_file()
+        or addon_file.stat().st_size == 0
+    ):
         return []
     targets = sorted(p for p in addons_dir.glob("*.bak") if _is_mcp_addon_backup(p))
     if not dry_run:
@@ -187,19 +208,32 @@ def read_addon_version(addon_file: Path) -> str:
     return ".".join(parts)
 
 
+def _remove_path(path: Path) -> None:
+    if is_reparse_or_symlink(path) or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
 def sync_skills(
     repo_skills_dir: Path,
     plugin_skills_dir: Path,
     *,
+    skills_repo_root: Path | None = None,
     arjun_repo_dir: Path | None = None,
     dry_run: bool = False,
 ) -> int:
+    if not repo_skills_dir.exists() and not is_reparse_or_symlink(repo_skills_dir):
+        raise FileNotFoundError(f"Skills source directory not found: {repo_skills_dir}")
+    allowed_root = skills_repo_root if skills_repo_root is not None else repo_skills_dir
+    validate_no_escaping_symlinks(repo_skills_dir, allowed_root)
     if not repo_skills_dir.is_dir():
         raise FileNotFoundError(f"Skills source directory not found: {repo_skills_dir}")
+
     skill_dirs = sorted(
         d
         for d in repo_skills_dir.iterdir()
-        if d.is_dir() and not d.is_symlink() and (d / "SKILL.md").is_file()
+        if d.is_dir() and not is_reparse_or_symlink(d) and (d / "SKILL.md").is_file()
     )
     if not skill_dirs:
         raise ValueError(
@@ -212,6 +246,8 @@ def sync_skills(
         validate_no_escaping_symlinks(src, repo_skills_dir)
 
     if dry_run:
+        if arjun_repo_dir is not None and arjun_repo_dir.exists():
+            validate_arjun_repo(arjun_repo_dir)
         curated_count = 2 if arjun_repo_dir is not None else 0
         return len(skill_dirs) + curated_count
 
@@ -219,11 +255,8 @@ def sync_skills(
     staging = plugin_skills_dir.parent / f".skills.staging.{os.getpid()}"
     backup = plugin_skills_dir.parent / f".skills.prev.{os.getpid()}"
     for scratch in (staging, backup):
-        if scratch.exists() or scratch.is_symlink():
-            if scratch.is_dir() and not scratch.is_symlink():
-                shutil.rmtree(scratch)
-            else:
-                scratch.unlink()
+        if scratch.exists() or is_reparse_or_symlink(scratch):
+            _remove_path(scratch)
 
     swapped = False
     had_backup = False
@@ -244,22 +277,24 @@ def sync_skills(
                 raise ValueError(f"Curated skills collide with EL4CTEO skills: {collisions}")
             total_count += len(curated_names)
 
-        if plugin_skills_dir.is_symlink():
+        if is_reparse_or_symlink(plugin_skills_dir):
             plugin_skills_dir.unlink()
         elif plugin_skills_dir.exists():
             plugin_skills_dir.rename(backup)
             had_backup = True
         staging.rename(plugin_skills_dir)
         swapped = True
-    except Exception:
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
+    except BaseException:
+        # Restore backup FIRST to minimize window where plugin_skills_dir is absent
         if not swapped and had_backup and not plugin_skills_dir.exists() and backup.exists():
             backup.rename(plugin_skills_dir)
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
         raise
 
-    if had_backup and backup.exists():
-        shutil.rmtree(backup, ignore_errors=True)
+    if had_backup and (backup.exists() or is_reparse_or_symlink(backup)):
+        with contextlib.suppress(OSError):
+            _remove_path(backup)
 
     return total_count
 
@@ -269,7 +304,8 @@ def enable_addon_in_blender(
     run_cmd: RunCmd,
 ) -> tuple[bool, str]:
     env = {**os.environ, "BLENDERMCP_NO_UPDATE_CHECK": "1"}
-    rc, out = run_cmd(
+    env.pop("BLENDER_USER_ADDONS", None)
+    res = run_cmd(
         [
             str(blender_exe),
             "--background",
@@ -282,9 +318,10 @@ def enable_addon_in_blender(
         ],
         env=env,
     )
-    if rc != 0:
-        return False, f"Blender exited {rc}: {out[-300:] if out else 'no output'}"
-    for line in out.splitlines():
+    if res.returncode != 0:
+        detail = res.combined[-300:] if res.combined else "no output"
+        return False, f"Blender exited {res.returncode}: {detail}"
+    for line in res.stdout.splitlines():
         if line.startswith("BLENDER_AGY_ENABLE "):
             try:
                 payload = json.loads(line[len("BLENDER_AGY_ENABLE ") :])
@@ -297,26 +334,60 @@ def enable_addon_in_blender(
             if payload.get("enabled"):
                 return True, "enabled and saved preferences"
             return False, payload.get("error") or "unknown error"
-    return False, f"Blender exited 0 without status marker: {out[-300:] if out else 'no output'}"
+    detail = res.combined[-300:] if res.combined else "no output"
+    return False, f"Blender exited 0 without status marker: {detail}"
 
 
 def _pull_or_clone_repo(
     repo_dir: Path,
     repo_url: str,
+    git_bin: Path,
     run_cmd: RunCmd,
 ) -> tuple[bool, str]:
+    git = str(git_bin)
     if (repo_dir / ".git").exists():
-        rc, out = run_cmd(["git", "-C", str(repo_dir), "pull", "--ff-only"])
-        if rc != 0:
-            return False, f"`git pull --ff-only` failed in {repo_dir}:\n{out}"
+        # Fetch + reset avoids wedging on shallow force-pushes or detached HEAD,
+        # while still failing closed on network/remote errors before touching HEAD.
+        res = run_cmd([git, "-C", str(repo_dir), "fetch", "--depth", "1", "origin"])
+        if res.returncode != 0:
+            return False, f"`git fetch` failed in {repo_dir}:\n{res.combined}"
+        res_reset = run_cmd([git, "-C", str(repo_dir), "reset", "--hard", "FETCH_HEAD"])
+        if res_reset.returncode != 0:
+            return (
+                False,
+                f"`git reset --hard FETCH_HEAD` failed in {repo_dir}:\n{res_reset.combined}",
+            )
     else:
+        if repo_dir.exists():
+            # Clean leftover empty directory from an interrupted clone
+            if repo_dir.is_dir() and not any(repo_dir.iterdir()):
+                repo_dir.rmdir()
+            else:
+                return False, (
+                    f"Existing non-git path at {repo_dir}; remove it or set a clean data directory."
+                )
         repo_dir.parent.mkdir(parents=True, exist_ok=True)
-        rc, out = run_cmd(["git", "clone", "--depth", "1", repo_url, str(repo_dir)])
-        if rc != 0:
-            return False, f"`git clone` failed for {repo_url}:\n{out}"
-    rc_sha, sha_out = run_cmd(["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"])
-    sha = sha_out.strip() if rc_sha == 0 and sha_out.strip() else "unknown"
+        res = run_cmd([git, "clone", "--depth", "1", repo_url, str(repo_dir)])
+        if res.returncode != 0:
+            return False, f"`git clone` failed for {repo_url}:\n{res.combined}"
+    res_sha = run_cmd([git, "-C", str(repo_dir), "rev-parse", "--short", "HEAD"])
+    sha = (
+        res_sha.stdout.strip() if res_sha.returncode == 0 and res_sha.stdout.strip() else "unknown"
+    )
     return True, sha
+
+
+def _preflight_tools(cfg: UpdateConfig) -> tuple[Path, Path, Path | None] | str:
+    if cfg.uvx_bin is None:
+        return "ERROR: `uvx` not found on PATH or ~/.local/bin. Install uv first."
+    if cfg.git_bin is None:
+        return "ERROR: `git` not found on PATH. Install git first."
+    if not cfg.skip_validate and cfg.agy_bin is None:
+        return (
+            "ERROR: `agy` CLI not found on PATH or ~/.local/bin. "
+            "Install Antigravity CLI or re-run with `--skip-validate`."
+        )
+    return cfg.uvx_bin, cfg.git_bin, cfg.agy_bin
 
 
 def run_update(
@@ -330,6 +401,13 @@ def run_update(
     prefix = "[DRY-RUN] " if dry_run else ""
     print(f"=== Blender Studio Updater ({'dry-run' if dry_run else 'live'}) ===")
 
+    # 0. Pre-flight required CLI tools BEFORE touching disk
+    preflight = _preflight_tools(cfg)
+    if isinstance(preflight, str):
+        print(preflight, file=sys.stderr)
+        return 1
+    uvx_bin, git_bin, agy_bin = preflight
+
     # 1. Resolve newest installed Blender (fail-closed before touching disk)
     newest = select_newest_blender(cfg.blender_candidates, version_probe=version_probe)
     if newest is None:
@@ -341,7 +419,6 @@ def run_update(
     blender_exe, (major, minor, patch) = newest
     ver_dir = f"{major}.{minor}"
     addons_dir = cfg.blender_support_dir / ver_dir / "scripts" / "addons"
-    running = is_blender_running()
     print(f"1. Newest Blender: {major}.{minor}.{patch} ({blender_exe})")
 
     # 2. Refresh mcp-for-blender & install addon into newest Blender FIRST
@@ -359,10 +436,15 @@ def run_update(
         if baks:
             print(f"   {prefix}Would delete MCP addon backups: {', '.join(p.name for p in baks)}")
     else:
-        addons_dir.mkdir(parents=True, exist_ok=True)
-        rc, out = run_cmd(
+        try:
+            addons_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            print(f"ERROR: Could not create addons directory {addons_dir}: {exc}", file=sys.stderr)
+            return 1
+
+        res = run_cmd(
             [
-                str(cfg.uvx_bin),
+                str(uvx_bin),
                 "--python",
                 cfg.python_pin,
                 "--refresh-package",
@@ -374,24 +456,37 @@ def run_update(
             ],
             env=mcp_env,
         )
-        if rc != 0:
-            print(f"ERROR: `{MCP_PACKAGE} install-addon` failed:\n{out}", file=sys.stderr)
+        if res.returncode != 0:
+            print(f"ERROR: `{MCP_PACKAGE} install-addon` failed:\n{res.combined}", file=sys.stderr)
             return 1
 
         addon_file = addons_dir / "blender_mcp.py"
-        if addon_file.is_symlink() or not addon_file.is_file() or addon_file.stat().st_size == 0:
+        if (
+            is_reparse_or_symlink(addon_file)
+            or not addon_file.is_file()
+            or addon_file.stat().st_size == 0
+        ):
             print(
                 f"ERROR: Expected non-empty addon at {addon_file} after install-addon.",
                 file=sys.stderr,
             )
             return 1
 
-        baks = clean_addon_backups(addons_dir, dry_run=False)
+        try:
+            baks = clean_addon_backups(addons_dir, dry_run=False)
+        except OSError as exc:
+            print(
+                f"ERROR: Failed cleaning MCP addon backups in {addons_dir}: {exc}", file=sys.stderr
+            )
+            return 1
         addon_ver = read_addon_version(addon_file)
         bak_note = f" (cleaned {len(baks)} MCP .bak)" if baks else ""
         print(
             f"2. Refreshed {MCP_PACKAGE} + installed addon v{addon_ver} -> {addons_dir}{bak_note}"
         )
+
+    # Re-check running state right after Step 2 to avoid TOCTOU across slow uvx downloads
+    running = is_blender_running()
 
     # 3. Prune older Blender version dirs ONLY after install succeeded & when Blender is closed
     if not cfg.prune_old_blender:
@@ -421,9 +516,13 @@ def run_update(
         else:
             print("3. No older Blender config dirs found.")
     else:
-        old_dirs = prune_old_blender_versions(
-            cfg.blender_support_dir, (major, minor), dry_run=False
-        )
+        try:
+            old_dirs = prune_old_blender_versions(
+                cfg.blender_support_dir, (major, minor), dry_run=False
+            )
+        except OSError as exc:
+            print(f"ERROR: Failed removing older Blender config dirs: {exc}", file=sys.stderr)
+            return 1
         if old_dirs:
             print(f"3. Removed older Blender config dirs: {', '.join(p.name for p in old_dirs)}")
         else:
@@ -457,28 +556,40 @@ def run_update(
 
     if dry_run:
         if (cfg.skills_repo_dir / ".git").exists():
-            print(f"5. [DRY-RUN] Would run `git -C {cfg.skills_repo_dir} pull --ff-only`")
+            print(f"5. [DRY-RUN] Would fetch & reset {cfg.skills_repo_dir}")
         else:
             print(f"5. [DRY-RUN] Would clone {EL4_SKILLS_REPO_URL} -> {cfg.skills_repo_dir}")
         if arjun_target is not None:
             if (arjun_target / ".git").exists():
-                print(f"   [DRY-RUN] Would run `git -C {arjun_target} pull --ff-only`")
+                print(f"   [DRY-RUN] Would fetch & reset {arjun_target}")
             else:
                 print(f"   [DRY-RUN] Would clone {ARJUN_SKILLS_REPO_URL} -> {arjun_target}")
-        if repo_skills.is_dir():
-            count = sync_skills(
-                repo_skills, plugin_skills, arjun_repo_dir=arjun_target, dry_run=True
-            )
+        if repo_skills.exists() or is_reparse_or_symlink(repo_skills):
+            try:
+                count = sync_skills(
+                    repo_skills,
+                    plugin_skills,
+                    skills_repo_root=cfg.skills_repo_dir,
+                    arjun_repo_dir=arjun_target,
+                    dry_run=True,
+                )
+            except (OSError, ValueError) as exc:
+                print(f"ERROR: Dry-run skill check failed: {exc}", file=sys.stderr)
+                return 1
             print(f"   [DRY-RUN] Would sync {count} skills -> {plugin_skills}")
     else:
-        ok_el4, el4_info = _pull_or_clone_repo(cfg.skills_repo_dir, EL4_SKILLS_REPO_URL, run_cmd)
+        ok_el4, el4_info = _pull_or_clone_repo(
+            cfg.skills_repo_dir, EL4_SKILLS_REPO_URL, git_bin, run_cmd
+        )
         if not ok_el4:
             print(f"ERROR: {el4_info}", file=sys.stderr)
             return 1
 
         arjun_note = ""
         if arjun_target is not None:
-            ok_arjun, arjun_info = _pull_or_clone_repo(arjun_target, ARJUN_SKILLS_REPO_URL, run_cmd)
+            ok_arjun, arjun_info = _pull_or_clone_repo(
+                arjun_target, ARJUN_SKILLS_REPO_URL, git_bin, run_cmd
+            )
             if not ok_arjun:
                 print(f"ERROR: {arjun_info}", file=sys.stderr)
                 return 1
@@ -488,6 +599,7 @@ def run_update(
             count = sync_skills(
                 repo_skills,
                 plugin_skills,
+                skills_repo_root=cfg.skills_repo_dir,
                 arjun_repo_dir=arjun_target,
                 dry_run=False,
             )
@@ -500,26 +612,30 @@ def run_update(
     if dry_run:
         shell_files = bootstrap_plugin_shell(
             cfg.plugin_dir,
-            uvx_bin=cfg.uvx_bin,
+            uvx_bin=uvx_bin,
             python_pin=cfg.python_pin,
             include_arjun=cfg.include_arjun,
             dry_run=True,
         )
         print(
             f"6. [DRY-RUN] Would bootstrap/refresh {len(shell_files)} plugin shell files "
-            f"in {cfg.plugin_dir} (uvx={cfg.uvx_bin})"
+            f"in {cfg.plugin_dir} (uvx={uvx_bin})"
         )
     else:
-        shell_files = bootstrap_plugin_shell(
-            cfg.plugin_dir,
-            uvx_bin=cfg.uvx_bin,
-            python_pin=cfg.python_pin,
-            include_arjun=cfg.include_arjun,
-            dry_run=False,
-        )
+        try:
+            shell_files = bootstrap_plugin_shell(
+                cfg.plugin_dir,
+                uvx_bin=uvx_bin,
+                python_pin=cfg.python_pin,
+                include_arjun=cfg.include_arjun,
+                dry_run=False,
+            )
+        except OSError as exc:
+            print(f"ERROR: Failed writing plugin shell in {cfg.plugin_dir}: {exc}", file=sys.stderr)
+            return 1
         print(
             f"6. Bootstrapped/refreshed {len(shell_files)} plugin shell files "
-            f"in {cfg.plugin_dir} (uvx={cfg.uvx_bin})"
+            f"in {cfg.plugin_dir} (uvx={uvx_bin})"
         )
 
     # 7. Validate Antigravity plugin & headless runner (--which and --list)
@@ -530,7 +646,7 @@ def run_update(
         else:
             print(
                 f"7. [DRY-RUN] Would validate plugin via "
-                f"`{cfg.agy_bin} plugin validate --strict {cfg.plugin_dir}`"
+                f"`{agy_bin} plugin validate --strict {cfg.plugin_dir}`"
             )
         print(f"   [DRY-RUN] Would verify headless runner `{runner}` (--which and --list)")
         print("=== Dry-run complete (zero files modified) ===")
@@ -538,10 +654,10 @@ def run_update(
 
     if cfg.skip_validate:
         print("7. Skipped `agy plugin validate --strict` (--skip-validate).")
-    else:
-        rc, out = run_cmd([str(cfg.agy_bin), "plugin", "validate", "--strict", str(cfg.plugin_dir)])
-        if rc != 0:
-            print(f"ERROR: Plugin validation failed:\n{out}", file=sys.stderr)
+    elif agy_bin is not None:
+        res_val = run_cmd([str(agy_bin), "plugin", "validate", "--strict", str(cfg.plugin_dir)])
+        if res_val.returncode != 0:
+            print(f"ERROR: Plugin validation failed:\n{res_val.combined}", file=sys.stderr)
             return 1
         print("7. Antigravity plugin validation: PASS (strict)")
 
@@ -549,12 +665,17 @@ def run_update(
         print(f"ERROR: Expected headless runner at {runner} after skill sync.", file=sys.stderr)
         return 1
 
-    rc, which_out = run_cmd([sys.executable, str(runner), "--which"])
-    if rc != 0:
-        print(f"ERROR: Headless runner `--which` failed:\n{which_out}", file=sys.stderr)
+    res_which = run_cmd([sys.executable, str(runner), "--which"])
+    if res_which.returncode != 0:
+        print(f"ERROR: Headless runner `--which` failed:\n{res_which.combined}", file=sys.stderr)
         return 1
-    resolved_which = which_out.strip()
-    if resolved_which and os.path.realpath(resolved_which) != os.path.realpath(str(blender_exe)):
+    resolved_which = res_which.stdout.strip()
+    if not resolved_which:
+        print("ERROR: Headless runner `--which` returned empty output.", file=sys.stderr)
+        return 1
+    if os.path.normcase(os.path.realpath(resolved_which)) != os.path.normcase(
+        os.path.realpath(str(blender_exe))
+    ):
         print(
             f"   WARNING: Headless runner resolved {resolved_which} (expected {blender_exe}); "
             "set BLENDER_EXE if needed."
@@ -562,18 +683,18 @@ def run_update(
     else:
         print(f"   Headless runner resolved: {resolved_which}")
 
-    rc, list_out = run_cmd([sys.executable, str(runner), "--list"])
-    if rc != 0:
-        print(f"ERROR: Headless runner `--list` failed:\n{list_out}", file=sys.stderr)
+    res_list = run_cmd([sys.executable, str(runner), "--list"])
+    if res_list.returncode != 0:
+        print(f"ERROR: Headless runner `--list` failed:\n{res_list.combined}", file=sys.stderr)
         return 1
     try:
-        list_data = json.loads(list_out)
+        list_data = json.loads(res_list.stdout)
         tool_count = len(list_data.get("tools", {})) if isinstance(list_data, dict) else 0
     except json.JSONDecodeError:
         tool_count = 0
     if tool_count == 0:
         print(
-            f"ERROR: Headless runner `--list` returned no tools:\n{list_out[:300]}",
+            f"ERROR: Headless runner `--list` returned no tools:\n{res_list.combined[:300]}",
             file=sys.stderr,
         )
         return 1

@@ -14,6 +14,8 @@ import os
 import re
 from pathlib import Path
 
+from blender_agy import __version__
+
 ARJUN_SKILLS_REPO_URL = "https://github.com/arjun988/blender-skills.git"
 
 REQUIRED_SHARED_REFS: tuple[str, ...] = (
@@ -43,45 +45,75 @@ ART_DIRECTION_TOPICS: tuple[tuple[str, str], ...] = (
 )
 
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n*", re.DOTALL)
+_MESHY_RE = re.compile(r"\bmeshy\b|meshy-3d|meshy_api_key", re.IGNORECASE)
+
+
+def is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if path is a symlink or a Windows NTFS junction."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction()) if callable(is_junction) else False
 
 
 def validate_no_escaping_symlinks(target: Path, allowed_root: Path) -> None:
-    """Raise ValueError if `target` or a descendant is a symlink outside `allowed_root`."""
-    resolved_root = allowed_root.resolve()
+    """Validate that `target` and all descendants stay strictly inside `allowed_root`.
 
-    def _check(entry: Path) -> None:
-        if entry.is_symlink():
-            resolved = entry.resolve()
-            try:
-                resolved.relative_to(resolved_root)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Refusing escaping symlink outside skills repo: {entry} -> {resolved}"
-                ) from exc
+    - Catches symlinked ancestor directories by resolving every entry unconditionally.
+    - Rejects circular symlinks (`RuntimeError` -> `ValueError`).
+    - Rejects ALL directory symlinks/junctions inside skill trees to prevent internal-link
+      escapes and infinite recursion during `shutil.copytree`.
+    """
+    try:
+        resolved_root = allowed_root.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Failed to resolve allowed root {allowed_root}: {exc}") from exc
 
-    _check(target)
-    if target.is_dir() and not target.is_symlink():
+    def _check_entry(entry: Path) -> None:
+        is_link = is_reparse_or_symlink(entry)
+        try:
+            resolved = entry.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"Refusing cyclic or broken symlink: {entry}") from exc
+        try:
+            resolved.relative_to(resolved_root)
+        except ValueError as exc:
+            raise ValueError(
+                f"Refusing escaping symlink or ancestor outside skills repo: {entry} -> {resolved}"
+            ) from exc
+        if is_link and resolved.is_dir():
+            raise ValueError(f"Refusing directory symlink inside skills repo: {entry}")
+
+    _check_entry(target)
+    if target.is_dir() and not is_reparse_or_symlink(target):
         for current, dirs, files in os.walk(target, followlinks=False):
             current_path = Path(current)
             for name in (*dirs, *files):
-                _check(current_path / name)
+                _check_entry(current_path / name)
 
 
 def strip_frontmatter(text: str) -> str:
     return _FRONTMATTER_RE.sub("", text, count=1).lstrip("\r\n")
 
 
-def sanitize_arjun_markdown(text: str, *, rewrite_parent_refs: bool = False) -> str:
-    """Normalize stale BlenderMCP names and links to match ahujasid/mcp-for-blender."""
+def sanitize_arjun_markdown(
+    text: str,
+    *,
+    parent_ref_replacement: str = "./",
+) -> str:
+    """Normalize stale BlenderMCP names, links, and strip any Meshy lines."""
     cleaned = text.replace("get_viewport_screenshot", "look")
     cleaned = cleaned.replace(
         "https://github.com/ahujasid/blender-mcp",
         "https://github.com/ahujasid/mcp-for-blender",
     )
     cleaned = cleaned.replace("ahujasid/blender-mcp", "ahujasid/mcp-for-blender")
-    if rewrite_parent_refs:
-        cleaned = cleaned.replace("../references/", "references/")
-    return cleaned
+    cleaned = cleaned.replace("../references/", parent_ref_replacement)
+    # Strip any lines referencing Meshy / MESHY_API_KEY so upstream edits never leak them
+    filtered_lines = [
+        line for line in cleaned.splitlines(keepends=True) if not _MESHY_RE.search(line)
+    ]
+    return "".join(filtered_lines)
 
 
 def _render_reference_match_skill(copied_refs: list[str]) -> str:
@@ -91,13 +123,13 @@ def _render_reference_match_skill(copied_refs: list[str]) -> str:
     return (
         "---\n"
         "name: blender-reference-match\n"
-        "description: Match a user-supplied reference photo or concept art in Blender via an "
+        "description: Match a user-supplied reference photo or concept art in Blender via a "
         "structured analysis, camera match, 3-tier geometry build, live `look` screenshot "
         "comparison loop, and game-ready naming/polycount standards.\n"
         "license: MIT\n"
         "metadata:\n"
         "  author: arjun988 (curated for blender-studio)\n"
-        '  version: "2.0.0"\n'
+        f'  version: "{__version__}"\n'
         "---\n\n"
         "# Reference Image Match & Production Standards\n\n"
         "Use this skill whenever the user attaches a photo, concept art, or render to recreate "
@@ -139,7 +171,7 @@ def _render_art_direction_skill(included_topics: list[tuple[str, str, list[str]]
         "license: MIT\n"
         "metadata:\n"
         "  author: arjun988 (curated for blender-studio)\n"
-        '  version: "2.0.0"\n'
+        f'  version: "{__version__}"\n'
         "---\n\n"
         "# Blender Art Direction & Specialized Disciplines\n\n"
         "Open only the matching reference guide below for creative direction, proportion rules, "
@@ -155,19 +187,36 @@ def _render_art_direction_skill(included_topics: list[tuple[str, str, list[str]]
     )
 
 
+def validate_arjun_repo(arjun_repo_dir: Path) -> Path:
+    """Validate repo containment and return `.claude/skills` directory."""
+    if not arjun_repo_dir.is_dir():
+        raise FileNotFoundError(f"arjun988 repo directory not found: {arjun_repo_dir}")
+    src_skills_root = arjun_repo_dir / ".claude" / "skills"
+    if not src_skills_root.exists() and not is_reparse_or_symlink(src_skills_root):
+        raise FileNotFoundError(
+            f"Expected `.claude/skills` inside arjun988 repo: {src_skills_root}"
+        )
+    # Ensure `.claude` and `.claude/skills` stay inside arjun_repo_dir (never symlinked out)
+    validate_no_escaping_symlinks(src_skills_root, arjun_repo_dir)
+    if not src_skills_root.is_dir():
+        raise FileNotFoundError(
+            f"Expected `.claude/skills` directory inside arjun988 repo: {src_skills_root}"
+        )
+    return src_skills_root
+
+
 def compile_curated_skills(arjun_repo_dir: Path, out_skills_dir: Path) -> list[str]:
     """Compile curated skills from `arjun_repo_dir` into `out_skills_dir`.
 
     Returns the sorted list of generated skill directory names.
     Raises FileNotFoundError or ValueError on missing required inputs or escaping symlinks.
     """
-    src_skills_root = arjun_repo_dir / ".claude" / "skills"
-    if not src_skills_root.is_dir():
-        raise FileNotFoundError(
-            f"Expected `.claude/skills` inside arjun988 repo: {src_skills_root}"
-        )
+    src_skills_root = validate_arjun_repo(arjun_repo_dir)
 
     shared_refs_dir = src_skills_root / "references"
+    if not shared_refs_dir.exists() and not is_reparse_or_symlink(shared_refs_dir):
+        raise FileNotFoundError(f"Missing shared references directory: {shared_refs_dir}")
+    validate_no_escaping_symlinks(shared_refs_dir, src_skills_root)
     if not shared_refs_dir.is_dir():
         raise FileNotFoundError(f"Missing shared references directory: {shared_refs_dir}")
 
@@ -179,7 +228,7 @@ def compile_curated_skills(arjun_repo_dir: Path, out_skills_dir: Path) -> list[s
     copied_refs: list[str] = []
     for filename in (*REQUIRED_SHARED_REFS, *OPTIONAL_SHARED_REFS):
         src_file = shared_refs_dir / filename
-        if not src_file.exists() and not src_file.is_symlink():
+        if not src_file.exists() and not is_reparse_or_symlink(src_file):
             if filename in REQUIRED_SHARED_REFS:
                 raise FileNotFoundError(f"Missing required reference file: {src_file}")
             continue
@@ -190,7 +239,7 @@ def compile_curated_skills(arjun_repo_dir: Path, out_skills_dir: Path) -> list[s
             continue
         raw = src_file.read_text(encoding="utf-8", errors="replace")
         (ref_out_dir / filename).write_text(
-            sanitize_arjun_markdown(raw, rewrite_parent_refs=True),
+            sanitize_arjun_markdown(raw, parent_ref_replacement="./"),
             encoding="utf-8",
         )
         copied_refs.append(filename)
@@ -209,10 +258,10 @@ def compile_curated_skills(arjun_repo_dir: Path, out_skills_dir: Path) -> list[s
     for topic, summary in ART_DIRECTION_TOPICS:
         topic_src = src_skills_root / topic
         skill_md = topic_src / "SKILL.md"
-        if not topic_src.is_dir() or not (skill_md.exists() or skill_md.is_symlink()):
+        if not topic_src.exists() and not is_reparse_or_symlink(topic_src):
             continue
         validate_no_escaping_symlinks(topic_src, src_skills_root)
-        if not skill_md.is_file():
+        if not topic_src.is_dir() or not skill_md.is_file():
             continue
 
         topic_out = art_refs_root / topic
@@ -220,7 +269,10 @@ def compile_curated_skills(arjun_repo_dir: Path, out_skills_dir: Path) -> list[s
 
         body = strip_frontmatter(skill_md.read_text(encoding="utf-8", errors="replace"))
         (topic_out / "guide.md").write_text(
-            sanitize_arjun_markdown(body, rewrite_parent_refs=False),
+            sanitize_arjun_markdown(
+                body,
+                parent_ref_replacement="../../../blender-reference-match/references/",
+            ),
             encoding="utf-8",
         )
 
@@ -231,12 +283,16 @@ def compile_curated_skills(arjun_repo_dir: Path, out_skills_dir: Path) -> list[s
                 validate_no_escaping_symlinks(ref_file, src_skills_root)
                 if not ref_file.is_file():
                     continue
+                out_name = "reference-guide.md" if ref_file.name == "guide.md" else ref_file.name
                 ref_text = ref_file.read_text(encoding="utf-8", errors="replace")
-                (topic_out / ref_file.name).write_text(
-                    sanitize_arjun_markdown(ref_text, rewrite_parent_refs=False),
+                (topic_out / out_name).write_text(
+                    sanitize_arjun_markdown(
+                        ref_text,
+                        parent_ref_replacement="../../../blender-reference-match/references/",
+                    ),
                     encoding="utf-8",
                 )
-                extra_ref_names.append(ref_file.name)
+                extra_ref_names.append(out_name)
 
         included_topics.append((topic, summary, extra_ref_names))
 

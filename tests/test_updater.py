@@ -1,12 +1,21 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from unittest import mock
 
 import pytest
 
 from blender_agy import cli, updater
+from blender_agy.updater import CmdResult
+
+
+def _try_symlink(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError as exc:
+        pytest.skip(f"Symlinks unavailable in this environment: {exc}")
 
 
 def _make_fake_el4_repo(root: Path, skill_names: tuple[str, ...] = ("blender-core",)) -> Path:
@@ -76,11 +85,26 @@ def _build_env(
         plugin_dir=plugin,
         uvx_bin=Path("/opt/bin/uvx"),
         agy_bin=Path("/opt/bin/agy"),
+        git_bin=Path("/usr/bin/git"),
         blender_candidates=[exe],
         prune_old_blender=prune_old_blender,
         include_arjun=include_arjun,
     )
     return cfg, support, cache, el4_repo, arjun_repo, plugin
+
+
+def test_default_run_cmd_keeps_stdout_and_stderr_separate() -> None:
+    res = updater.default_run_cmd(
+        [
+            sys.executable,
+            "-c",
+            "import sys; print('{\"ok\": true}'); print('warning noise', file=sys.stderr)",
+        ]
+    )
+    assert res.returncode == 0
+    assert res.stdout.strip() == '{"ok": true}'
+    assert "warning noise" in res.stderr
+    assert "warning noise" not in res.stdout
 
 
 def test_prune_old_blender_versions_numeric_and_preserves_non_versions_and_symlinks(
@@ -93,7 +117,7 @@ def test_prune_old_blender_versions_numeric_and_preserves_non_versions_and_symli
         (base / name / "marker.txt").write_text("x", encoding="utf-8")
     external = tmp_path / "ext_target"
     external.mkdir()
-    (base / "4.1").symlink_to(external)
+    _try_symlink(base / "4.1", external, target_is_directory=True)
 
     planned = updater.prune_old_blender_versions(base, (5, 3), dry_run=True)
     assert sorted(p.name for p in planned) == ["4.5", "5.2"]
@@ -120,19 +144,16 @@ def test_clean_addon_backups_only_removes_mcp_backups_and_skips_symlinks(tmp_pat
     outside = tmp_path / "real_outside.txt"
     outside.write_text("keep", encoding="utf-8")
     link_bak = addons / "linked_mcp.py.bak"
-    link_bak.symlink_to(outside)
+    _try_symlink(link_bak, outside)
 
-    # Missing blender_mcp.py -> refuse
     assert updater.clean_addon_backups(addons, dry_run=False) == []
     assert mcp_bak.is_file()
 
-    # Empty blender_mcp.py -> refuse
     addon = addons / "blender_mcp.py"
     addon.write_text("", encoding="utf-8")
     assert updater.clean_addon_backups(addons, dry_run=False) == []
     assert mcp_bak.is_file()
 
-    # Valid addon -> remove only MCP backup
     addon.write_text('bl_info = {"name": "MCP for Blender", "version": (2, 9)}\n', encoding="utf-8")
     assert [p.name for p in updater.clean_addon_backups(addons, dry_run=True)] == [
         "blender_mcp.py.bak"
@@ -158,6 +179,7 @@ def test_sync_skills_combines_el4_and_curated_arjun_atomically(tmp_path: Path) -
     dry_count = updater.sync_skills(
         el4_repo / "skills",
         plugin_skills,
+        skills_repo_root=el4_repo,
         arjun_repo_dir=arjun_repo,
         dry_run=True,
     )
@@ -167,6 +189,7 @@ def test_sync_skills_combines_el4_and_curated_arjun_atomically(tmp_path: Path) -
     live_count = updater.sync_skills(
         el4_repo / "skills",
         plugin_skills,
+        skills_repo_root=el4_repo,
         arjun_repo_dir=arjun_repo,
         dry_run=False,
     )
@@ -178,7 +201,37 @@ def test_sync_skills_combines_el4_and_curated_arjun_atomically(tmp_path: Path) -
     assert os.access(plugin_skills / "blender-core" / "scripts" / "run_in_blender.py", os.X_OK)
 
 
-def test_sync_skills_fails_closed_on_empty_el4_or_escaping_symlink(tmp_path: Path) -> None:
+def test_sync_skills_rolls_back_on_swap_interrupt(tmp_path: Path) -> None:
+    el4_repo = _make_fake_el4_repo(tmp_path)
+    plugin_skills = tmp_path / "plugin" / "skills"
+    (plugin_skills / "original").mkdir(parents=True)
+    (plugin_skills / "original" / "SKILL.md").write_text("original", encoding="utf-8")
+
+    real_rename = Path.rename
+    calls = {"n": 0}
+
+    def flaky_rename(self: Path, target: Path) -> Path:
+        calls["n"] += 1
+        # Allow moving plugin_skills -> backup, then fail moving staging -> plugin_skills
+        if calls["n"] == 2:
+            raise KeyboardInterrupt("simulated interrupt during swap")
+        return real_rename(self, target)
+
+    with (
+        mock.patch.object(Path, "rename", flaky_rename),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        updater.sync_skills(
+            el4_repo / "skills",
+            plugin_skills,
+            skills_repo_root=el4_repo,
+            dry_run=False,
+        )
+
+    assert (plugin_skills / "original" / "SKILL.md").read_text(encoding="utf-8") == "original"
+
+
+def test_sync_skills_rejects_empty_escaping_and_internal_dir_symlinks(tmp_path: Path) -> None:
     empty_el4 = tmp_path / "empty_skills"
     empty_el4.mkdir()
     plugin_skills = tmp_path / "plugin_skills"
@@ -189,32 +242,50 @@ def test_sync_skills_fails_closed_on_empty_el4_or_escaping_symlink(tmp_path: Pat
         updater.sync_skills(empty_el4, plugin_skills, dry_run=False)
     assert (plugin_skills / "existing-skill" / "SKILL.md").is_file()
 
+    # Internal dir symlink loop/escape inside EL4CTEO skill (C1)
     el4_repo = _make_fake_el4_repo(tmp_path)
+    helper = el4_repo / "skills" / "helper"
+    helper.mkdir()
     secret = tmp_path / "outside_secret.txt"
     secret.write_text("secret", encoding="utf-8")
-    (el4_repo / "skills" / "blender-core" / "leak.txt").symlink_to(secret)
-    with pytest.raises(ValueError, match="escaping"):
-        updater.sync_skills(el4_repo / "skills", plugin_skills, dry_run=False)
+    _try_symlink(helper / "leak.txt", secret)
+    _try_symlink(
+        el4_repo / "skills" / "blender-core" / "sub",
+        helper,
+        target_is_directory=True,
+    )
+    with pytest.raises(ValueError, match="directory symlink"):
+        updater.sync_skills(
+            el4_repo / "skills",
+            plugin_skills,
+            skills_repo_root=el4_repo,
+            dry_run=False,
+        )
     assert (plugin_skills / "existing-skill" / "SKILL.md").is_file()
 
 
-def test_enable_addon_in_blender_checks_rc_and_markers() -> None:
+def test_enable_addon_in_blender_strips_user_addons_and_checks_markers() -> None:
     exe = Path("/Applications/Blender.app/Contents/MacOS/Blender")
-    ok, msg = updater.enable_addon_in_blender(
-        exe,
-        lambda cmd, **k: (0, 'BLENDER_AGY_ENABLE {"already": ["blender_mcp"], "enabled": false}'),
-    )
+    seen_env: dict[str, str] = {}
+
+    def fake_ok(cmd, env=None, cwd=None) -> CmdResult:
+        seen_env.update(env or {})
+        return CmdResult(0, 'BLENDER_AGY_ENABLE {"already": ["blender_mcp"], "enabled": false}\n')
+
+    with mock.patch.dict(os.environ, {"BLENDER_USER_ADDONS": "/tmp/hijack"}):
+        ok, msg = updater.enable_addon_in_blender(exe, fake_ok)
     assert ok and "already" in msg
+    assert "BLENDER_USER_ADDONS" not in seen_env
 
     ok_bad_rc, _ = updater.enable_addon_in_blender(
         exe,
-        lambda cmd, **k: (1, 'BLENDER_AGY_ENABLE {"already": [], "enabled": true}'),
+        lambda cmd, **k: CmdResult(1, 'BLENDER_AGY_ENABLE {"already": [], "enabled": true}'),
     )
     assert not ok_bad_rc
 
     ok_err, msg_err = updater.enable_addon_in_blender(
         exe,
-        lambda cmd, **k: (
+        lambda cmd, **k: CmdResult(
             0,
             'BLENDER_AGY_ENABLE {"already": [], "enabled": false, "error": "boom"}',
         ),
@@ -223,9 +294,23 @@ def test_enable_addon_in_blender_checks_rc_and_markers() -> None:
 
     ok_malformed, _ = updater.enable_addon_in_blender(
         exe,
-        lambda cmd, **k: (0, "BLENDER_AGY_ENABLE {bad"),
+        lambda cmd, **k: CmdResult(0, "BLENDER_AGY_ENABLE {bad"),
     )
     assert not ok_malformed
+
+
+def test_run_update_preflight_fails_before_touching_disk(tmp_path: Path) -> None:
+    cfg, support, _, _, _, plugin = _build_env(tmp_path)
+    cfg.uvx_bin = None
+    assert updater.run_update(cfg, version_probe=lambda _p: (5, 3, 1)) != 0
+    assert (support / "5.2").is_dir()
+    assert not plugin.exists()
+
+    cfg.uvx_bin = Path("/opt/bin/uvx")
+    cfg.agy_bin = None
+    cfg.skip_validate = False
+    assert updater.run_update(cfg, version_probe=lambda _p: (5, 3, 1)) != 0
+    assert (support / "5.2").is_dir()
 
 
 def test_run_update_fail_closed_when_blender_missing(tmp_path: Path) -> None:
@@ -235,7 +320,7 @@ def test_run_update_fail_closed_when_blender_missing(tmp_path: Path) -> None:
         cfg,
         dry_run=False,
         version_probe=lambda _p: None,
-        run_cmd=lambda cmd, **k: called.append([str(c) for c in cmd]) or (0, ""),
+        run_cmd=lambda cmd, **k: called.append([str(c) for c in cmd]) or CmdResult(0, ""),
     )
     assert rc != 0
     assert called == []
@@ -243,7 +328,7 @@ def test_run_update_fail_closed_when_blender_missing(tmp_path: Path) -> None:
     assert not plugin.exists()
 
 
-def test_run_update_live_happy_path_bootstraps_prunes_default_and_syncs_30_style_skills(
+def test_run_update_live_happy_path_handles_stderr_noise_and_rechecks_running(
     tmp_path: Path,
 ) -> None:
     cfg, support, cache, _, _, plugin = _build_env(tmp_path, prune_old_blender=True)
@@ -251,7 +336,7 @@ def test_run_update_live_happy_path_bootstraps_prunes_default_and_syncs_30_style
     install_envs: list[dict[str, str]] = []
     five_two_existed_during_install = False
 
-    def fake_run(cmd, env=None, cwd=None):
+    def fake_run(cmd, env=None, cwd=None) -> CmdResult:
         nonlocal five_two_existed_during_install
         s = [str(c) for c in cmd]
         called_cmds.append(s)
@@ -266,10 +351,16 @@ def test_run_update_live_happy_path_bootstraps_prunes_default_and_syncs_30_style
             (addons / "blender_mcp.py.bak").write_text("old", encoding="utf-8")
             (addons / "unrelated.py.bak").write_text("keep", encoding="utf-8")
         if "--background" in s:
-            return 0, 'BLENDER_AGY_ENABLE {"already": [], "enabled": true, "error": null}'
+            return CmdResult(
+                0,
+                'BLENDER_AGY_ENABLE {"already": [], "enabled": true, "error": null}\n',
+                "Blender warning on stderr\n",
+            )
+        if "--which" in s:
+            return CmdResult(0, str(cfg.blender_candidates[0]) + "\n", "deprecation warning\n")
         if "--list" in s:
-            return 0, '{"ok": true, "tools": {"qa_check": "x"}}'
-        return 0, "ok"
+            return CmdResult(0, '{"ok": true, "tools": {"qa_check": "x"}}\n', "stderr noise\n")
+        return CmdResult(0, "abc1234\n")
 
     with mock.patch.dict(os.environ, {"BLENDER_USER_ADDONS": "/tmp/hijack"}):
         rc = updater.run_update(
@@ -290,7 +381,6 @@ def test_run_update_live_happy_path_bootstraps_prunes_default_and_syncs_30_style
     assert (addons_dir / "unrelated.py.bak").is_file()
     assert "BLENDER_USER_ADDONS" not in install_envs[0]
     assert not any(len(c) >= 3 and c[1:3] == ["cache", "clean"] for c in called_cmds)
-    # Plugin shell bootstrapped + 3 skills (1 EL4CTEO + 2 curated arjun988)
     assert (plugin / "plugin.json").is_file()
     assert (plugin / "mcp_config.json").is_file()
     assert (plugin / "rules" / "AGENTS.md").is_file()
@@ -303,17 +393,19 @@ def test_run_update_live_happy_path_bootstraps_prunes_default_and_syncs_30_style
 def test_run_update_keep_old_blender_flag_preserves_old_dirs(tmp_path: Path) -> None:
     cfg, support, _, _, _, _ = _build_env(tmp_path, prune_old_blender=False)
 
-    def fake_run(cmd, env=None, cwd=None):
+    def fake_run(cmd, env=None, cwd=None) -> CmdResult:
         s = [str(c) for c in cmd]
         if "install-addon" in s:
             addons = Path(s[s.index("--addons-dir") + 1])
             addons.mkdir(parents=True, exist_ok=True)
             (addons / "blender_mcp.py").write_text('bl_info = {"version": (2, 9)}\n')
         if "--background" in s:
-            return 0, 'BLENDER_AGY_ENABLE {"already": ["blender_mcp"], "enabled": false}'
+            return CmdResult(0, 'BLENDER_AGY_ENABLE {"already": ["blender_mcp"], "enabled": false}')
+        if "--which" in s:
+            return CmdResult(0, str(cfg.blender_candidates[0]))
         if "--list" in s:
-            return 0, '{"ok": true, "tools": {"qa_check": "x"}}'
-        return 0, "ok"
+            return CmdResult(0, '{"ok": true, "tools": {"qa_check": "x"}}')
+        return CmdResult(0, "ok")
 
     rc = updater.run_update(
         cfg,
@@ -326,22 +418,22 @@ def test_run_update_keep_old_blender_flag_preserves_old_dirs(tmp_path: Path) -> 
     assert (support / "5.2").is_dir()
 
 
-def test_run_update_preserves_skills_when_arjun_pull_fails(tmp_path: Path) -> None:
+def test_run_update_preserves_skills_when_arjun_fetch_fails(tmp_path: Path) -> None:
     cfg, _, _, _, arjun_repo, plugin = _build_env(tmp_path)
     (plugin / "skills" / "existing").mkdir(parents=True)
     (plugin / "skills" / "existing" / "SKILL.md").write_text("keep", encoding="utf-8")
 
-    def fake_run(cmd, env=None, cwd=None):
+    def fake_run(cmd, env=None, cwd=None) -> CmdResult:
         s = [str(c) for c in cmd]
         if "install-addon" in s:
             addons = Path(s[s.index("--addons-dir") + 1])
             addons.mkdir(parents=True, exist_ok=True)
             (addons / "blender_mcp.py").write_text('bl_info = {"version": (2, 9)}\n')
         if "--background" in s:
-            return 0, 'BLENDER_AGY_ENABLE {"already": ["blender_mcp"], "enabled": false}'
-        if "pull" in s and str(arjun_repo) in s:
-            return 1, "fatal: arjun network failure"
-        return 0, "ok"
+            return CmdResult(0, 'BLENDER_AGY_ENABLE {"already": ["blender_mcp"], "enabled": false}')
+        if "fetch" in s and str(arjun_repo) in s:
+            return CmdResult(1, "", "fatal: arjun network failure")
+        return CmdResult(0, "ok")
 
     rc = updater.run_update(
         cfg,
@@ -352,6 +444,47 @@ def test_run_update_preserves_skills_when_arjun_pull_fails(tmp_path: Path) -> No
     )
     assert rc != 0
     assert (plugin / "skills" / "existing" / "SKILL.md").is_file()
+
+
+def test_run_update_fresh_clone_when_repos_missing(tmp_path: Path) -> None:
+    cfg, _, _, el4_repo, arjun_repo, plugin = _build_env(tmp_path)
+    import shutil
+
+    shutil.rmtree(el4_repo)
+    shutil.rmtree(arjun_repo)
+    cloned: list[str] = []
+
+    def fake_run(cmd, env=None, cwd=None) -> CmdResult:
+        s = [str(c) for c in cmd]
+        if "install-addon" in s:
+            addons = Path(s[s.index("--addons-dir") + 1])
+            addons.mkdir(parents=True, exist_ok=True)
+            (addons / "blender_mcp.py").write_text('bl_info = {"version": (2, 9)}\n')
+        if "clone" in s:
+            dest = Path(s[-1])
+            cloned.append(dest.name)
+            if dest == el4_repo:
+                _make_fake_el4_repo(tmp_path)
+            else:
+                _make_fake_arjun_repo(tmp_path)
+        if "--background" in s:
+            return CmdResult(0, 'BLENDER_AGY_ENABLE {"already": ["blender_mcp"], "enabled": false}')
+        if "--which" in s:
+            return CmdResult(0, str(cfg.blender_candidates[0]))
+        if "--list" in s:
+            return CmdResult(0, '{"ok": true, "tools": {"qa_check": "x"}}')
+        return CmdResult(0, "abc1234")
+
+    rc = updater.run_update(
+        cfg,
+        dry_run=False,
+        version_probe=lambda _p: (5, 3, 1),
+        is_blender_running=lambda: False,
+        run_cmd=fake_run,
+    )
+    assert rc == 0
+    assert cloned == ["el4-repo", "arjun-repo"]
+    assert (plugin / "skills" / "blender-reference-match" / "SKILL.md").is_file()
 
 
 def test_run_update_dry_run_executes_zero_mutating_commands(tmp_path: Path) -> None:
@@ -367,7 +500,7 @@ def test_run_update_dry_run_executes_zero_mutating_commands(tmp_path: Path) -> N
         dry_run=True,
         version_probe=lambda _p: (5, 3, 1),
         is_blender_running=lambda: False,
-        run_cmd=lambda cmd, **k: called_cmds.append([str(c) for c in cmd]) or (0, "ok"),
+        run_cmd=lambda cmd, **k: called_cmds.append([str(c) for c in cmd]) or CmdResult(0, "ok"),
     )
     assert rc == 0
     assert called_cmds == []
@@ -375,21 +508,6 @@ def test_run_update_dry_run_executes_zero_mutating_commands(tmp_path: Path) -> N
     assert (addons / "blender_mcp.py.bak").is_file()
     assert (cache / "essentials_53").is_dir()
     assert not plugin.exists()
-
-
-def test_cli_parses_flags_and_defaults_prune_true() -> None:
-    parser = cli.build_parser()
-    defaults = parser.parse_args([])
-    assert defaults.dry_run is False
-    assert defaults.keep_old_blender is False
-    assert defaults.no_arjun is False
-    assert defaults.skip_validate is False
-
-    custom = parser.parse_args(["--dry-run", "--keep-old-blender", "--no-arjun", "--skip-validate"])
-    assert custom.dry_run is True
-    assert custom.keep_old_blender is True
-    assert custom.no_arjun is True
-    assert custom.skip_validate is True
 
 
 def test_run_update_does_not_prune_old_versions_when_install_fails_or_missing_addon(
@@ -403,7 +521,9 @@ def test_run_update_does_not_prune_old_versions_when_install_fails_or_missing_ad
         version_probe=lambda _p: (5, 3, 1),
         is_blender_running=lambda: False,
         run_cmd=lambda cmd, **k: (
-            (1, "network error") if "install-addon" in [str(c) for c in cmd] else (0, "ok")
+            CmdResult(1, "", "network error")
+            if "install-addon" in [str(c) for c in cmd]
+            else CmdResult(0, "ok")
         ),
     )
     assert rc != 0
@@ -414,7 +534,7 @@ def test_run_update_does_not_prune_old_versions_when_install_fails_or_missing_ad
         dry_run=False,
         version_probe=lambda _p: (5, 3, 1),
         is_blender_running=lambda: False,
-        run_cmd=lambda cmd, **k: (0, "ok"),
+        run_cmd=lambda cmd, **k: CmdResult(0, "ok"),
     )
     assert rc2 != 0
     assert (support / "5.2").is_dir()
@@ -424,7 +544,7 @@ def test_run_update_skips_pruning_and_headless_enable_when_blender_running(tmp_p
     cfg, support, _, _, _, _ = _build_env(tmp_path)
     called_cmds: list[list[str]] = []
 
-    def fake_run(cmd, env=None, cwd=None):
+    def fake_run(cmd, env=None, cwd=None) -> CmdResult:
         s = [str(c) for c in cmd]
         called_cmds.append(s)
         if "install-addon" in s:
@@ -432,9 +552,11 @@ def test_run_update_skips_pruning_and_headless_enable_when_blender_running(tmp_p
             addons.mkdir(parents=True, exist_ok=True)
             (addons / "blender_mcp.py").write_text('bl_info = {"version": (2, 9)}\n')
             (addons / "blender_mcp.py.bak").write_text("old")
+        if "--which" in s:
+            return CmdResult(0, str(cfg.blender_candidates[0]))
         if "--list" in s:
-            return 0, '{"ok": true, "tools": {"qa_check": "x"}}'
-        return 0, "ok"
+            return CmdResult(0, '{"ok": true, "tools": {"qa_check": "x"}}')
+        return CmdResult(0, "ok")
 
     rc = updater.run_update(
         cfg,
@@ -449,24 +571,53 @@ def test_run_update_skips_pruning_and_headless_enable_when_blender_running(tmp_p
     assert not (support / "5.3" / "scripts" / "addons" / "blender_mcp.py.bak").exists()
 
 
+def test_run_update_fails_on_empty_which_output(tmp_path: Path) -> None:
+    cfg, _, _, _, _, _ = _build_env(tmp_path)
+
+    def fake_run(cmd, env=None, cwd=None) -> CmdResult:
+        s = [str(c) for c in cmd]
+        if "install-addon" in s:
+            addons = Path(s[s.index("--addons-dir") + 1])
+            addons.mkdir(parents=True, exist_ok=True)
+            (addons / "blender_mcp.py").write_text('bl_info = {"version": (2, 9)}\n')
+        if "--background" in s:
+            return CmdResult(0, 'BLENDER_AGY_ENABLE {"already": ["blender_mcp"], "enabled": false}')
+        if "--which" in s:
+            return CmdResult(0, "\n")
+        return CmdResult(0, "ok")
+
+    rc = updater.run_update(
+        cfg,
+        dry_run=False,
+        version_probe=lambda _p: (5, 3, 1),
+        is_blender_running=lambda: False,
+        run_cmd=fake_run,
+    )
+    assert rc != 0
+
+
 def test_sync_skills_replaces_dangling_symlink_and_rejects_curated_collision(
     tmp_path: Path,
 ) -> None:
     el4_repo = _make_fake_el4_repo(tmp_path, ("blender-core", "blender-reference-match"))
     arjun_repo = _make_fake_arjun_repo(tmp_path)
     plugin_skills = tmp_path / "plugin_skills"
-    plugin_skills.symlink_to(tmp_path / "does_not_exist")
+    _try_symlink(plugin_skills, tmp_path / "does_not_exist")
 
-    # Without arjun, dangling symlink is cleanly replaced
-    count = updater.sync_skills(el4_repo / "skills", plugin_skills, dry_run=False)
+    count = updater.sync_skills(
+        el4_repo / "skills",
+        plugin_skills,
+        skills_repo_root=el4_repo,
+        dry_run=False,
+    )
     assert count == 2
     assert plugin_skills.is_dir() and not plugin_skills.is_symlink()
 
-    # With arjun colliding on blender-reference-match, fail closed & preserve previous dir
     with pytest.raises(ValueError, match="collide"):
         updater.sync_skills(
             el4_repo / "skills",
             plugin_skills,
+            skills_repo_root=el4_repo,
             arjun_repo_dir=arjun_repo,
             dry_run=False,
         )
@@ -478,7 +629,7 @@ def test_run_update_no_arjun_and_skip_validate(tmp_path: Path) -> None:
     cfg.skip_validate = True
     called_cmds: list[list[str]] = []
 
-    def fake_run(cmd, env=None, cwd=None):
+    def fake_run(cmd, env=None, cwd=None) -> CmdResult:
         s = [str(c) for c in cmd]
         called_cmds.append(s)
         if "install-addon" in s:
@@ -486,10 +637,12 @@ def test_run_update_no_arjun_and_skip_validate(tmp_path: Path) -> None:
             addons.mkdir(parents=True, exist_ok=True)
             (addons / "blender_mcp.py").write_text('bl_info = {"version": (2, 9)}\n')
         if "--background" in s:
-            return 0, 'BLENDER_AGY_ENABLE {"already": ["blender_mcp"], "enabled": false}'
+            return CmdResult(0, 'BLENDER_AGY_ENABLE {"already": ["blender_mcp"], "enabled": false}')
+        if "--which" in s:
+            return CmdResult(0, str(cfg.blender_candidates[0]))
         if "--list" in s:
-            return 0, '{"ok": true, "tools": {"qa_check": "x"}}'
-        return 0, "ok"
+            return CmdResult(0, '{"ok": true, "tools": {"qa_check": "x"}}')
+        return CmdResult(0, "ok")
 
     rc = updater.run_update(
         cfg,
@@ -505,7 +658,14 @@ def test_run_update_no_arjun_and_skip_validate(tmp_path: Path) -> None:
     assert not (plugin / "skills" / "blender-reference-match").exists()
 
 
-def test_cli_main_forwards_flags_to_run_update() -> None:
+def test_cli_parses_flags_and_forwards_to_run_update() -> None:
+    parser = cli.build_parser()
+    defaults = parser.parse_args([])
+    assert defaults.dry_run is False
+    assert defaults.keep_old_blender is False
+    assert defaults.no_arjun is False
+    assert defaults.skip_validate is False
+
     with mock.patch("blender_agy.cli.run_update", return_value=0) as run_mock:
         rc = cli.main(["--dry-run", "--keep-old-blender", "--no-arjun", "--skip-validate"])
     assert rc == 0

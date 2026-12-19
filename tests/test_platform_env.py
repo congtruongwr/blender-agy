@@ -1,10 +1,20 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from blender_agy import platform_env as pe
+
+
+def _try_symlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"Symlinks unavailable in this environment: {exc}")
 
 
 def test_parse_blender_version_valid_and_invalid() -> None:
@@ -52,7 +62,7 @@ def test_default_paths_across_platforms(tmp_path: Path) -> None:
     assert pe.default_blender_support_dir(
         system="Windows", home=home, env={"APPDATA": str(tmp_path / "roaming")}
     ) == (tmp_path / "roaming" / "Blender Foundation" / "Blender")
-    assert pe.default_blender_support_dir(system="Windows", home=home, env={}) == (
+    assert pe.default_blender_support_dir(system="Windows", home=home, env={"APPDATA": ""}) == (
         home / "AppData" / "Roaming" / "Blender Foundation" / "Blender"
     )
 
@@ -71,30 +81,49 @@ def test_default_paths_across_platforms(tmp_path: Path) -> None:
     )
 
 
-def test_discover_blender_candidates_respects_env_and_deduplicates(tmp_path: Path) -> None:
+def test_default_blender_globs_cover_windows_per_user_and_empty_env(tmp_path: Path) -> None:
+    win_globs = pe._default_blender_globs(
+        "Windows",
+        tmp_path,
+        {"ProgramFiles": "", "ProgramFiles(x86)": "", "LOCALAPPDATA": ""},
+    )
+    joined = "\n".join(win_globs)
+    assert "Blender Foundation" in joined
+    assert "Steam" in joined
+    assert str(tmp_path / "AppData" / "Local" / "Blender Foundation") in joined
+    assert all(not g.startswith("Blender Foundation") for g in win_globs)
+
+
+def test_discover_blender_candidates_respects_env_whitespace_and_deduplicates(
+    tmp_path: Path,
+) -> None:
     real_exe = tmp_path / "blender_real"
     real_exe.write_text("#!/bin/sh\necho Blender 5.3.1\n", encoding="utf-8")
     real_exe.chmod(0o755)
     link_exe = tmp_path / "blender_link"
-    link_exe.symlink_to(real_exe)
+    _try_symlink(link_exe, real_exe)
 
     with mock.patch("shutil.which", return_value=str(link_exe)):
         found = pe.discover_blender_candidates(
             system="Linux",
             home=tmp_path,
-            env={"BLENDER_EXE": str(real_exe)},
-            extra_globs=(),
+            env={"BLENDER_EXE": f"  {real_exe}  "},
+            globs=(),
         )
     assert found == [real_exe]
 
 
-def test_default_is_blender_running_posix_and_fail_safe() -> None:
+def test_default_is_blender_running_posix_uses_portable_pgrep_and_fails_safe() -> None:
     with (
         mock.patch("shutil.which", return_value="/usr/bin/pgrep"),
         mock.patch("os.access", return_value=True),
     ):
-        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "123\n")):
+        with mock.patch(
+            "subprocess.run", return_value=subprocess.CompletedProcess([], 0, "123\n")
+        ) as run_mock:
             assert pe.default_is_blender_running(system="Darwin") is True
+            assert run_mock.call_args.args[0] == ["/usr/bin/pgrep", "-x", "[bB]lender"]
+
         with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "")):
             assert pe.default_is_blender_running(system="Linux") is False
         with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 2, "")):
@@ -127,19 +156,30 @@ def test_default_is_blender_running_windows_and_fail_safe() -> None:
         assert pe.default_is_blender_running(system="Windows") is True
 
 
-def test_resolve_executable_prefers_local_bin_then_path(tmp_path: Path) -> None:
+def test_resolve_executable_prefers_absolute_path_ignores_cwd_and_falls_back(
+    tmp_path: Path,
+) -> None:
     home = tmp_path / "home"
     local_bin = home / ".local" / "bin"
     local_bin.mkdir(parents=True)
-    uvx = local_bin / "uvx"
-    uvx.write_text("#!/bin/sh\n", encoding="utf-8")
-    uvx.chmod(0o755)
+    local_uvx = local_bin / "uvx"
+    local_uvx.write_text("#!/bin/sh\n", encoding="utf-8")
+    local_uvx.chmod(0o755)
 
-    assert pe.resolve_executable("uvx", system="Darwin", home=home) == uvx
+    active_bin = tmp_path / "active_bin"
+    active_bin.mkdir()
+    active_uvx = active_bin / "uvx"
+    active_uvx.write_text("#!/bin/sh\n", encoding="utf-8")
+    active_uvx.chmod(0o755)
 
-    with mock.patch("shutil.which", return_value="/usr/local/bin/agy"):
-        resolved = pe.resolve_executable("agy", system="Darwin", home=home)
-        assert resolved == Path("/usr/local/bin/agy")
+    # Active PATH entry wins over ~/.local/bin
+    env_with_active = {"PATH": f".{os.pathsep}{active_bin}"}
+    assert pe.resolve_executable("uvx", system="Darwin", home=home, env=env_with_active) == (
+        active_uvx
+    )
 
-    with mock.patch("shutil.which", return_value=None):
-        assert pe.resolve_executable("agy", system="Darwin", home=home) == (local_bin / "agy")
+    # Relative CWD entry is stripped from PATH -> falls back to ~/.local/bin
+    assert pe.resolve_executable("uvx", system="Darwin", home=home, env={"PATH": "."}) == local_uvx
+
+    # Missing binary returns None instead of fabricating a nonexistent path
+    assert pe.resolve_executable("agy", system="Darwin", home=home, env={"PATH": ""}) is None

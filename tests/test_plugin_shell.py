@@ -28,7 +28,6 @@ def test_bootstrap_plugin_shell_creates_valid_manifest_dynamic_uvx_and_assets(
     assert manifest["homepage"] == "https://github.com/congtruongwr/blender-agy"
     assert manifest["repository"] == "https://github.com/congtruongwr/blender-agy"
     assert len(manifest["suggestedPrompts"]) == 3
-    # Ensure only valid Antigravity top-level manifest keys
     allowed_keys = {
         "name",
         "displayName",
@@ -64,6 +63,21 @@ def test_bootstrap_plugin_shell_creates_valid_manifest_dynamic_uvx_and_assets(
 
     logo = (plugin_dir / "assets" / "logo.svg").read_text(encoding="utf-8")
     assert "<svg" in logo
+
+
+def test_bootstrap_plugin_shell_without_arjun_omits_arjun_references(tmp_path: Path) -> None:
+    plugin_dir = tmp_path / "blender-studio-el4"
+    ps.bootstrap_plugin_shell(
+        plugin_dir,
+        uvx_bin=Path("/usr/local/bin/uvx"),
+        include_arjun=False,
+        dry_run=False,
+    )
+    manifest = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
+    assert "arjun988" not in manifest["description"]
+    rules = (plugin_dir / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+    assert "blender-reference-match" not in rules
+    assert "all 28 skills" in rules
 
 
 def test_bootstrap_plugin_shell_dry_run_writes_nothing(tmp_path: Path) -> None:
