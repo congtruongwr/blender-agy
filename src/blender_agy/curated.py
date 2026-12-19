@@ -87,8 +87,9 @@ def validate_no_escaping_symlinks(target: Path, allowed_root: Path) -> None:
     _check_entry(target)
     if target.is_dir() and not is_reparse_or_symlink(target):
         for current, dirs, files in os.walk(target, followlinks=False):
+            dirs.sort()
             current_path = Path(current)
-            for name in (*dirs, *files):
+            for name in (*dirs, *sorted(files)):
                 _check_entry(current_path / name)
 
 

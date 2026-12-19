@@ -242,13 +242,11 @@ def test_sync_skills_rejects_empty_escaping_and_internal_dir_symlinks(tmp_path: 
         updater.sync_skills(empty_el4, plugin_skills, dry_run=False)
     assert (plugin_skills / "existing-skill" / "SKILL.md").is_file()
 
-    # Internal dir symlink loop/escape inside EL4CTEO skill (C1)
-    el4_repo = _make_fake_el4_repo(tmp_path)
+    # Case A: Internal dir symlink inside EL4CTEO skill (C1 loop/escape prevention)
+    el4_repo = _make_fake_el4_repo(tmp_path / "case_dir_link")
     helper = el4_repo / "skills" / "helper"
     helper.mkdir()
-    secret = tmp_path / "outside_secret.txt"
-    secret.write_text("secret", encoding="utf-8")
-    _try_symlink(helper / "leak.txt", secret)
+    (helper / "safe.txt").write_text("ok", encoding="utf-8")
     _try_symlink(
         el4_repo / "skills" / "blender-core" / "sub",
         helper,
@@ -259,6 +257,20 @@ def test_sync_skills_rejects_empty_escaping_and_internal_dir_symlinks(tmp_path: 
             el4_repo / "skills",
             plugin_skills,
             skills_repo_root=el4_repo,
+            dry_run=False,
+        )
+    assert (plugin_skills / "existing-skill" / "SKILL.md").is_file()
+
+    # Case B: Escaping file symlink inside EL4CTEO skill tree
+    el4_repo2 = _make_fake_el4_repo(tmp_path / "case_file_escape")
+    secret = tmp_path / "outside_secret.txt"
+    secret.write_text("secret", encoding="utf-8")
+    _try_symlink(el4_repo2 / "skills" / "blender-core" / "leak.txt", secret)
+    with pytest.raises(ValueError, match="escaping"):
+        updater.sync_skills(
+            el4_repo2 / "skills",
+            plugin_skills,
+            skills_repo_root=el4_repo2,
             dry_run=False,
         )
     assert (plugin_skills / "existing-skill" / "SKILL.md").is_file()

@@ -165,13 +165,13 @@ def test_compile_curated_skills_rejects_escaping_symlink_and_symlinked_ancestors
     with pytest.raises(ValueError, match=r"escaping|directory symlink"):
         curated.compile_curated_skills(repo2, tmp_path / "out2")
 
-    # Case 3: internal dir symlink pointing to dir with escaping file (C1 bypass)
+    # Case 3: internal dir symlink inside `.claude/skills` (C1 bypass)
     repo3 = _make_fake_arjun_repo(tmp_path / "case3")
-    evil = repo3 / ".claude" / "skills" / "evil_dir"
-    evil.mkdir()
-    _try_symlink(evil / "SKILL.md", secret)
+    internal_dir = repo3 / ".claude" / "skills" / "internal_dir"
+    internal_dir.mkdir()
+    (internal_dir / "SKILL.md").write_text("---\nname: archviz\n---\n# Archviz\n", encoding="utf-8")
     shutil.rmtree(repo3 / ".claude" / "skills" / "archviz")
-    _try_symlink(repo3 / ".claude" / "skills" / "archviz", evil, target_is_directory=True)
+    _try_symlink(repo3 / ".claude" / "skills" / "archviz", internal_dir, target_is_directory=True)
     with pytest.raises(ValueError, match="directory symlink"):
         curated.compile_curated_skills(repo3, tmp_path / "out3")
 
