@@ -63,3 +63,15 @@ uv run ty check src/
 uv run pytest
 uv build
 ```
+
+If you move a local checkout of this repository to another directory, recreate the local virtualenv so its paths stay valid (your installed `update-blender-agy` tool and Antigravity plugin are unaffected):
+
+```bash
+# macOS / Linux
+rm -rf .venv && uv sync --all-groups
+```
+
+```powershell
+# Windows (PowerShell)
+Remove-Item -Recurse -Force .venv; uv sync --all-groups
+```
