@@ -92,7 +92,104 @@ def test_default_blender_globs_cover_windows_per_user_and_empty_env(tmp_path: Pa
     assert "Steam" in joined
     assert str(tmp_path / "AppData" / "Local" / "Programs" / "Blender Foundation") in joined
     assert str(tmp_path / "AppData" / "Local" / "Blender Foundation") in joined
+    assert str(tmp_path / "scoop" / "apps" / "blender" / "current" / "blender.exe") in joined
     assert all(not g.startswith("Blender Foundation") for g in win_globs)
+
+
+def test_probe_blender_addons_dir_parses_marker_strips_user_addons_and_falls_back(
+    tmp_path: Path,
+) -> None:
+    exe = tmp_path / "Blender"
+    scripts_dir = tmp_path / "portable" / "scripts"
+    seen_cmd: list[str] = []
+    seen_env: dict[str, str] = {}
+
+    def fake_ok(cmd, capture_output, text, errors, timeout, env):
+        seen_cmd[:] = list(cmd)
+        seen_env.update(env)
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=(
+                "noise line\n"
+                f'BLENDER_AGY_SCRIPTS {{"scripts": {scripts_dir.as_posix()!r}}}\n'.replace("'", '"')
+            ),
+            stderr="stderr warning noise\n",
+        )
+
+    with (
+        mock.patch.dict(os.environ, {"BLENDER_USER_ADDONS": "/tmp/hijack"}),
+        mock.patch("subprocess.run", side_effect=fake_ok),
+    ):
+        result = pe.probe_blender_addons_dir(exe)
+
+    assert result == scripts_dir / "addons"
+    assert "--factory-startup" in seen_cmd
+    assert "--background" in seen_cmd
+    assert "--python-exit-code" in seen_cmd
+    assert "BLENDER_USER_ADDONS" not in seen_env
+
+    # Non-zero exit code -> None
+    with mock.patch(
+        "subprocess.run",
+        return_value=subprocess.CompletedProcess(
+            [], 1, stdout='BLENDER_AGY_SCRIPTS {"scripts": "' + scripts_dir.as_posix() + '"}\n'
+        ),
+    ):
+        assert pe.probe_blender_addons_dir(exe) is None
+
+    # Relative path -> None
+    with mock.patch(
+        "subprocess.run",
+        return_value=subprocess.CompletedProcess(
+            [], 0, stdout='BLENDER_AGY_SCRIPTS {"scripts": "relative/scripts"}\n'
+        ),
+    ):
+        assert pe.probe_blender_addons_dir(exe) is None
+
+    # Empty path -> None
+    with mock.patch(
+        "subprocess.run",
+        return_value=subprocess.CompletedProcess(
+            [], 0, stdout='BLENDER_AGY_SCRIPTS {"scripts": ""}\n'
+        ),
+    ):
+        assert pe.probe_blender_addons_dir(exe) is None
+
+    # Malformed JSON -> None
+    with mock.patch(
+        "subprocess.run",
+        return_value=subprocess.CompletedProcess([], 0, stdout="BLENDER_AGY_SCRIPTS {bad\n"),
+    ):
+        assert pe.probe_blender_addons_dir(exe) is None
+
+    # OSError -> None
+    with mock.patch("subprocess.run", side_effect=OSError("missing blender")):
+        assert pe.probe_blender_addons_dir(exe) is None
+
+
+def test_detect_env_warnings_flags_wsl_and_root_sudo() -> None:
+    assert pe.detect_env_warnings(system="Darwin", release="24.0.0", env={}, euid=501) == []
+    assert pe.detect_env_warnings(system="Linux", release="6.8.0-generic", env={}, euid=1000) == []
+    assert pe.detect_env_warnings(system="Windows", release="11", env={}, euid=0) == []
+
+    # WSL via WSL_DISTRO_NAME, WSL_INTEROP, or kernel release string
+    for rel, env in (
+        ("6.6.0", {"WSL_DISTRO_NAME": "Ubuntu"}),
+        ("6.6.0", {"WSL_INTEROP": "/run/WSL/1_interop"}),
+        ("5.15.153.1-microsoft-standard-WSL2", {}),
+    ):
+        warnings = pe.detect_env_warnings(system="Linux", release=rel, env=env, euid=1000)
+        assert any("WSL" in w for w in warnings), warnings
+
+    # root / sudo on POSIX
+    root_warnings = pe.detect_env_warnings(system="Linux", release="6.8.0", env={}, euid=0)
+    assert any("root" in w.lower() or "sudo" in w.lower() for w in root_warnings)
+
+    sudo_warnings = pe.detect_env_warnings(
+        system="Darwin", release="24.0.0", env={"SUDO_USER": "alice"}, euid=501
+    )
+    assert any("sudo" in w.lower() or "root" in w.lower() for w in sudo_warnings)
 
 
 def test_discover_blender_candidates_respects_env_whitespace_and_deduplicates(

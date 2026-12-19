@@ -40,8 +40,17 @@ update-blender-agy
 | `--dry-run` | Print planned actions without touching disk or running mutating commands |
 | `--keep-old-blender` | Keep older Blender config directories (default prunes `< major.minor` directories after addon install succeeds and only when Blender is closed) |
 | `--no-arjun` | Sync only the 28 `EL4CTEO/blender-skills` skills without the 2 curated `arjun988` skills |
-| `--skip-validate` | Skip `agy plugin validate --strict` (useful if `agy` CLI is not installed) |
+| `--blender-exe PATH` | Explicit Blender executable path (for portable/custom drives, overrides auto-discovery) |
+| `--plugin-dir PATH` | Explicit Antigravity `blender-studio` plugin destination directory |
+| `--skip-validate` | Always skip `agy plugin validate --strict` (if `agy` CLI is missing, validation auto-skips with a warning) |
+| `--require-validate` | Fail closed before making changes if the `agy` CLI is not found |
 | `--version` | Show installed `blender-agy` version |
+
+### Notes for Custom / Non-Standard Environments
+
+- **Portable, Snap, Flatpak & `BLENDER_USER_CONFIG`:** `update-blender-agy` probes Blender directly via `bpy.utils.user_resource("SCRIPTS")` so addons install into the directory Blender actually loads (falling back to OS defaults if probing fails). For portable/custom layouts, older-version pruning is skipped automatically for safety.
+- **WSL:** Run from Windows PowerShell so Antigravity Desktop on Windows sees `%USERPROFILE%\.gemini\config\plugins\blender-studio` (or pass `--plugin-dir`).
+- **Avoid `sudo`:** Run as your normal user account so the plugin and Blender addons are not written into `/root` or `/var/root`.
 
 ## What One Run Does
 

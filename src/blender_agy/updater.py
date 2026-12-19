@@ -26,7 +26,9 @@ from blender_agy.platform_env import (
     default_data_dir,
     default_is_blender_running,
     default_plugin_dir,
+    detect_env_warnings,
     discover_blender_candidates,
+    probe_blender_addons_dir,
     probe_blender_version,
     resolve_executable,
     select_newest_blender,
@@ -94,6 +96,7 @@ class UpdateConfig:
     prune_old_blender: bool = True
     include_arjun: bool = True
     skip_validate: bool = False
+    require_validate: bool = False
 
     @classmethod
     def default(
@@ -102,19 +105,32 @@ class UpdateConfig:
         prune_old_blender: bool = True,
         include_arjun: bool = True,
         skip_validate: bool = False,
+        require_validate: bool = False,
+        blender_exe: Path | None = None,
+        plugin_dir: Path | None = None,
     ) -> UpdateConfig:
         data_dir = default_data_dir()
+        candidates = (
+            [Path(blender_exe).expanduser()]
+            if blender_exe is not None
+            else discover_blender_candidates()
+        )
+        resolved_plugin_dir = (
+            Path(plugin_dir).expanduser() if plugin_dir is not None else default_plugin_dir()
+        )
         return cls(
             blender_support_dir=default_blender_support_dir(),
             skills_repo_dir=data_dir / "blender-skills",
             arjun_repo_dir=data_dir / "arjun988-blender-skills",
-            plugin_dir=default_plugin_dir(),
+            plugin_dir=resolved_plugin_dir,
             uvx_bin=resolve_executable("uvx"),
             agy_bin=resolve_executable("agy"),
             git_bin=resolve_executable("git"),
+            blender_candidates=candidates,
             prune_old_blender=prune_old_blender,
             include_arjun=include_arjun,
             skip_validate=skip_validate,
+            require_validate=require_validate,
         )
 
 
@@ -377,15 +393,30 @@ def _pull_or_clone_repo(
     return True, sha
 
 
+def derive_support_dir(
+    addons_dir: Path,
+    expected_ver_dir: str,
+    fallback: Path,
+) -> tuple[Path, bool]:
+    """Return `(support_dir, can_prune)` inferred from a Blender scripts/addons path."""
+    if (
+        addons_dir.name == "addons"
+        and addons_dir.parent.name == "scripts"
+        and addons_dir.parent.parent.name == expected_ver_dir
+    ):
+        return addons_dir.parent.parent.parent, True
+    return fallback, False
+
+
 def _preflight_tools(cfg: UpdateConfig) -> tuple[Path, Path, Path | None] | str:
     if cfg.uvx_bin is None:
         return "ERROR: `uvx` not found on PATH or ~/.local/bin. Install uv first."
     if cfg.git_bin is None:
         return "ERROR: `git` not found on PATH. Install git first."
-    if not cfg.skip_validate and cfg.agy_bin is None:
+    if cfg.require_validate and cfg.agy_bin is None:
         return (
-            "ERROR: `agy` CLI not found on PATH or ~/.local/bin. "
-            "Install Antigravity CLI or re-run with `--skip-validate`."
+            "ERROR: `agy` CLI not found on PATH or ~/.local/bin "
+            "(--require-validate was specified). Install Antigravity CLI first."
         )
     return cfg.uvx_bin, cfg.git_bin, cfg.agy_bin
 
@@ -395,11 +426,16 @@ def run_update(
     *,
     dry_run: bool = False,
     version_probe: Callable[[Path], tuple[int, int, int] | None] = probe_blender_version,
+    addons_dir_probe: Callable[[Path], Path | None] = probe_blender_addons_dir,
     is_blender_running: Callable[[], bool] = default_is_blender_running,
+    env_warnings: Callable[[], list[str]] = detect_env_warnings,
     run_cmd: RunCmd = default_run_cmd,
 ) -> int:
     prefix = "[DRY-RUN] " if dry_run else ""
     print(f"=== Blender Studio Updater ({'dry-run' if dry_run else 'live'}) ===")
+
+    for warning in env_warnings():
+        print(f"WARNING: {warning}")
 
     # 0. Pre-flight required CLI tools BEFORE touching disk
     preflight = _preflight_tools(cfg)
@@ -418,8 +454,17 @@ def run_update(
         return 1
     blender_exe, (major, minor, patch) = newest
     ver_dir = f"{major}.{minor}"
-    addons_dir = cfg.blender_support_dir / ver_dir / "scripts" / "addons"
-    print(f"1. Newest Blender: {major}.{minor}.{patch} ({blender_exe})")
+    probed_addons = addons_dir_probe(blender_exe)
+    if probed_addons is not None:
+        addons_dir = probed_addons
+        addons_source = " (probed from Blender)"
+    else:
+        addons_dir = cfg.blender_support_dir / ver_dir / "scripts" / "addons"
+        addons_source = ""
+    effective_support_dir, can_prune = derive_support_dir(
+        addons_dir, ver_dir, cfg.blender_support_dir
+    )
+    print(f"1. Newest Blender: {major}.{minor}.{patch} ({blender_exe}){addons_source}")
 
     # 2. Refresh mcp-for-blender & install addon into newest Blender FIRST
     mcp_env = {
@@ -491,8 +536,10 @@ def run_update(
     # 3. Prune older Blender version dirs ONLY after install succeeded & when Blender is closed
     if not cfg.prune_old_blender:
         print("3. Preserving older Blender config dirs (--keep-old-blender).")
+    elif not can_prune:
+        print("3. Portable/custom Blender scripts layout detected; skipping older version pruning.")
     elif dry_run:
-        old_dirs = prune_old_blender_versions(cfg.blender_support_dir, (major, minor), dry_run=True)
+        old_dirs = prune_old_blender_versions(effective_support_dir, (major, minor), dry_run=True)
         if running and old_dirs:
             print(
                 f"3. {prefix}Blender is running -> would skip pruning older dirs: "
@@ -506,7 +553,7 @@ def run_update(
         else:
             print("3. No older Blender config dirs found.")
     elif running:
-        old_dirs = prune_old_blender_versions(cfg.blender_support_dir, (major, minor), dry_run=True)
+        old_dirs = prune_old_blender_versions(effective_support_dir, (major, minor), dry_run=True)
         if old_dirs:
             print(
                 f"3. Blender is running; deferred pruning older config dirs "
@@ -518,7 +565,7 @@ def run_update(
     else:
         try:
             old_dirs = prune_old_blender_versions(
-                cfg.blender_support_dir, (major, minor), dry_run=False
+                effective_support_dir, (major, minor), dry_run=False
             )
         except OSError as exc:
             print(f"ERROR: Failed removing older Blender config dirs: {exc}", file=sys.stderr)
@@ -643,6 +690,11 @@ def run_update(
     if dry_run:
         if cfg.skip_validate:
             print("7. [DRY-RUN] Would skip `agy plugin validate --strict` (--skip-validate)")
+        elif agy_bin is None:
+            print(
+                "7. [DRY-RUN] WARNING: agy CLI not found; would skip plugin validation "
+                "(pass `--require-validate` to enforce)."
+            )
         else:
             print(
                 f"7. [DRY-RUN] Would validate plugin via "
@@ -654,7 +706,12 @@ def run_update(
 
     if cfg.skip_validate:
         print("7. Skipped `agy plugin validate --strict` (--skip-validate).")
-    elif agy_bin is not None:
+    elif agy_bin is None:
+        print(
+            "7. WARNING: agy CLI not found on PATH; skipping plugin validation "
+            "(install agy CLI or pass --require-validate to enforce)."
+        )
+    else:
         res_val = run_cmd([str(agy_bin), "plugin", "validate", "--strict", str(cfg.plugin_dir)])
         if res_val.returncode != 0:
             print(f"ERROR: Plugin validation failed:\n{res_val.combined}", file=sys.stderr)

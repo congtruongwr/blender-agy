@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+import json
 import os
 import platform
 import re
@@ -12,6 +13,10 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 _BLENDER_VER_RE = re.compile(r"Blender\s+(\d+)\.(\d+)(?:\.(\d+))?")
+_PROBE_SCRIPTS_EXPR = (
+    'import json, bpy; print("BLENDER_AGY_SCRIPTS " + '
+    'json.dumps({"scripts": bpy.utils.user_resource("SCRIPTS")}))'
+)
 
 
 def current_system() -> str:
@@ -148,6 +153,7 @@ def _default_blender_globs(
             str(Path(local_app) / "Programs" / "Blender Foundation" / "Blender*" / "blender.exe"),
             str(Path(local_app) / "Blender Foundation" / "Blender*" / "blender.exe"),
             str(Path(local_app) / "Programs" / "Blender*" / "blender.exe"),
+            str(user_home / "scoop" / "apps" / "blender" / "current" / "blender.exe"),
             str(Path(prog_x86) / "Steam" / "steamapps" / "common" / "Blender" / "blender.exe"),
         )
     return (
@@ -219,6 +225,91 @@ def probe_blender_version(executable: Path) -> tuple[int, int, int] | None:
     if proc.returncode != 0:
         return None
     return parse_blender_version(proc.stdout)
+
+
+def probe_blender_addons_dir(executable: Path) -> Path | None:
+    """Ask Blender directly for its active user scripts/addons directory, or return None."""
+    env = {**os.environ, "BLENDERMCP_NO_UPDATE_CHECK": "1"}
+    env.pop("BLENDER_USER_ADDONS", None)
+    try:
+        proc = subprocess.run(
+            [
+                str(executable),
+                "--background",
+                "--factory-startup",
+                "--python-exit-code",
+                "1",
+                "--python-expr",
+                _PROBE_SCRIPTS_EXPR,
+            ],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        if line.startswith("BLENDER_AGY_SCRIPTS "):
+            try:
+                payload = json.loads(line[len("BLENDER_AGY_SCRIPTS ") :])
+            except json.JSONDecodeError:
+                return None
+            if not isinstance(payload, dict):
+                return None
+            scripts = payload.get("scripts")
+            if not isinstance(scripts, str):
+                return None
+            cleaned = scripts.strip()
+            if not cleaned:
+                return None
+            scripts_path = Path(cleaned)
+            if not scripts_path.is_absolute():
+                return None
+            return scripts_path / "addons"
+    return None
+
+
+def detect_env_warnings(
+    *,
+    system: str | None = None,
+    release: str | None = None,
+    env: Mapping[str, str] | None = None,
+    euid: int | None = None,
+) -> list[str]:
+    """Return actionable warnings for WSL or root/sudo environments."""
+    sys_name = system or current_system()
+    rel = platform.release() if release is None else release
+    environ = os.environ if env is None else env
+    warnings: list[str] = []
+
+    if sys_name == "Linux" and (
+        bool(environ.get("WSL_DISTRO_NAME"))
+        or bool(environ.get("WSL_INTEROP"))
+        or "microsoft" in rel.lower()
+    ):
+        warnings.append(
+            "WSL detected: Antigravity Desktop on Windows reads "
+            r"%USERPROFILE%\.gemini\config\plugins\blender-studio, not WSL's home directory. "
+            "Run from Windows PowerShell or pass `--plugin-dir`."
+        )
+
+    if sys_name != "Windows":
+        if euid is None:
+            geteuid = getattr(os, "geteuid", None)
+            effective_uid = geteuid() if callable(geteuid) else -1
+        else:
+            effective_uid = euid
+        if effective_uid == 0 or bool(environ.get("SUDO_USER")):
+            warnings.append(
+                "Running as root/sudo: plugin and Blender addons will be written to root's home "
+                "instead of your user account. Re-run without `sudo`."
+            )
+
+    return warnings
 
 
 def select_newest_blender(

@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "blender-agy"
-version = "2.0.0"
+version = "2.1.0"
 description = "One-command cross-platform installer and updater for Antigravity's Blender Studio plugin (mcp-for-blender + EL4CTEO/blender-skills + curated arjun988/blender-skills)."
 readme = "README.md"
 license = "MIT"

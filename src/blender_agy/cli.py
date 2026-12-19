@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from pathlib import Path
 
 from blender_agy import __version__
 from blender_agy.updater import UpdateConfig, run_update
@@ -39,9 +40,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip curated skills from arjun988/blender-skills (sync only EL4CTEO's 28 skills).",
     )
     parser.add_argument(
+        "--blender-exe",
+        type=Path,
+        default=None,
+        help="Explicit Blender executable path (overrides auto-discovery).",
+    )
+    parser.add_argument(
+        "--plugin-dir",
+        type=Path,
+        default=None,
+        help="Explicit Antigravity blender-studio plugin directory.",
+    )
+    validate_group = parser.add_mutually_exclusive_group()
+    validate_group.add_argument(
         "--skip-validate",
         action="store_true",
-        help="Skip `agy plugin validate --strict` (for environments without the `agy` CLI).",
+        help="Skip `agy plugin validate --strict` (default auto-skips with warning if missing).",
+    )
+    validate_group.add_argument(
+        "--require-validate",
+        action="store_true",
+        help="Fail closed in pre-flight if the `agy` CLI is not found.",
     )
     return parser
 
@@ -52,6 +71,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         prune_old_blender=not args.keep_old_blender,
         include_arjun=not args.no_arjun,
         skip_validate=args.skip_validate,
+        require_validate=args.require_validate,
+        blender_exe=args.blender_exe,
+        plugin_dir=args.plugin_dir,
     )
     return run_update(cfg, dry_run=args.dry_run)
 

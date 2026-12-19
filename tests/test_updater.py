@@ -319,10 +319,151 @@ def test_run_update_preflight_fails_before_touching_disk(tmp_path: Path) -> None
     assert not plugin.exists()
 
     cfg.uvx_bin = Path("/opt/bin/uvx")
-    cfg.agy_bin = None
-    cfg.skip_validate = False
+    cfg.git_bin = None
     assert updater.run_update(cfg, version_probe=lambda _p: (5, 3, 1)) != 0
     assert (support / "5.2").is_dir()
+    assert not plugin.exists()
+
+    cfg.git_bin = Path("/usr/bin/git")
+    cfg.agy_bin = None
+    cfg.skip_validate = False
+    cfg.require_validate = True
+    assert updater.run_update(cfg, version_probe=lambda _p: (5, 3, 1)) != 0
+    assert (support / "5.2").is_dir()
+    assert not plugin.exists()
+
+
+def test_derive_support_dir_handles_standard_snap_and_portable_layouts(tmp_path: Path) -> None:
+    fallback = tmp_path / "fallback"
+    snap_addons = (
+        tmp_path
+        / "snap"
+        / "blender"
+        / "current"
+        / ".config"
+        / "blender"
+        / "5.3"
+        / "scripts"
+        / "addons"
+    )
+    assert updater.derive_support_dir(snap_addons, "5.3", fallback) == (
+        snap_addons.parent.parent.parent,
+        True,
+    )
+
+    portable_addons = tmp_path / "blender_portable" / "portable" / "scripts" / "addons"
+    assert updater.derive_support_dir(portable_addons, "5.3", fallback) == (fallback, False)
+
+    custom_addons = tmp_path / "custom_scripts" / "my_addons"
+    assert updater.derive_support_dir(custom_addons, "5.3", fallback) == (fallback, False)
+
+
+def test_run_update_uses_probed_addons_dir_and_skips_prune_for_portable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg, support, _, _, _, _ = _build_env(tmp_path, prune_old_blender=True)
+    portable_addons = tmp_path / "blender_portable" / "portable" / "scripts" / "addons"
+    seen_addons_arg: list[str] = []
+
+    def fake_run(cmd, env=None, cwd=None) -> CmdResult:
+        s = [str(c) for c in cmd]
+        if "install-addon" in s:
+            dest = Path(s[s.index("--addons-dir") + 1])
+            seen_addons_arg.append(str(dest))
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "blender_mcp.py").write_text('bl_info = {"version": (2, 9)}\n')
+        if "--background" in s:
+            return CmdResult(0, 'BLENDER_AGY_ENABLE {"already": ["blender_mcp"], "enabled": false}')
+        if "--which" in s:
+            return CmdResult(0, str(cfg.blender_candidates[0]))
+        if "--list" in s:
+            return CmdResult(0, '{"ok": true, "tools": {"qa_check": "x"}}')
+        return CmdResult(0, "abc1234")
+
+    rc = updater.run_update(
+        cfg,
+        dry_run=False,
+        version_probe=lambda _p: (5, 3, 1),
+        addons_dir_probe=lambda _p: portable_addons,
+        is_blender_running=lambda: False,
+        run_cmd=fake_run,
+    )
+    assert rc == 0
+    assert seen_addons_arg == [str(portable_addons)]
+    assert (portable_addons / "blender_mcp.py").is_file()
+    assert (support / "5.2").is_dir()
+    out = capsys.readouterr().out
+    assert "probed from Blender" in out
+    assert "skipping older version pruning" in out
+
+
+def test_run_update_auto_skips_validation_when_agy_missing_unless_required(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg, _, _, _, _, plugin = _build_env(tmp_path)
+    cfg.agy_bin = None
+    cfg.skip_validate = False
+    cfg.require_validate = False
+    called_cmds: list[list[str]] = []
+
+    def fake_run(cmd, env=None, cwd=None) -> CmdResult:
+        s = [str(c) for c in cmd]
+        called_cmds.append(s)
+        if "install-addon" in s:
+            addons = Path(s[s.index("--addons-dir") + 1])
+            addons.mkdir(parents=True, exist_ok=True)
+            (addons / "blender_mcp.py").write_text('bl_info = {"version": (2, 9)}\n')
+        if "--background" in s:
+            return CmdResult(0, 'BLENDER_AGY_ENABLE {"already": ["blender_mcp"], "enabled": false}')
+        if "--which" in s:
+            return CmdResult(0, str(cfg.blender_candidates[0]))
+        if "--list" in s:
+            return CmdResult(0, '{"ok": true, "tools": {"qa_check": "x"}}')
+        return CmdResult(0, "abc1234")
+
+    rc = updater.run_update(
+        cfg,
+        dry_run=False,
+        version_probe=lambda _p: (5, 3, 1),
+        addons_dir_probe=lambda _p: None,
+        is_blender_running=lambda: False,
+        run_cmd=fake_run,
+    )
+    assert rc == 0
+    assert not any("validate" in c for c in called_cmds)
+    assert (plugin / "plugin.json").is_file()
+    out = capsys.readouterr().out
+    assert "WARNING: agy CLI not found" in out
+
+    # With require_validate=True, fails closed before touching disk
+    cfg2, support2, _, _, _, plugin2 = _build_env(tmp_path / "req")
+    cfg2.agy_bin = None
+    cfg2.require_validate = True
+    rc2 = updater.run_update(
+        cfg2,
+        dry_run=False,
+        version_probe=lambda _p: (5, 3, 1),
+        addons_dir_probe=lambda _p: None,
+    )
+    assert rc2 != 0
+    assert (support2 / "5.2").is_dir()
+    assert not plugin2.exists()
+
+
+def test_run_update_prints_env_warnings(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cfg, _, _, _, _, _ = _build_env(tmp_path)
+    rc = updater.run_update(
+        cfg,
+        dry_run=True,
+        version_probe=lambda _p: (5, 3, 1),
+        addons_dir_probe=lambda _p: None,
+        is_blender_running=lambda: False,
+        env_warnings=lambda: ["WSL detected test warning", "root detected test warning"],
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "WSL detected test warning" in out
+    assert "root detected test warning" in out
 
 
 def test_run_update_fail_closed_when_blender_missing(tmp_path: Path) -> None:
@@ -674,19 +815,42 @@ def test_run_update_no_arjun_and_skip_validate(tmp_path: Path) -> None:
     assert not (plugin / "skills" / "blender-reference-match").exists()
 
 
-def test_cli_parses_flags_and_forwards_to_run_update() -> None:
+def test_cli_parses_flags_and_forwards_to_run_update(tmp_path: Path) -> None:
     parser = cli.build_parser()
     defaults = parser.parse_args([])
     assert defaults.dry_run is False
     assert defaults.keep_old_blender is False
     assert defaults.no_arjun is False
     assert defaults.skip_validate is False
+    assert defaults.require_validate is False
+    assert defaults.blender_exe is None
+    assert defaults.plugin_dir is None
 
+    # Mutually exclusive validation flags
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--skip-validate", "--require-validate"])
+
+    custom_blender = tmp_path / "custom" / "blender"
+    custom_plugin = tmp_path / "custom-plugin"
     with mock.patch("blender_agy.cli.run_update", return_value=0) as run_mock:
-        rc = cli.main(["--dry-run", "--keep-old-blender", "--no-arjun", "--skip-validate"])
+        rc = cli.main(
+            [
+                "--dry-run",
+                "--keep-old-blender",
+                "--no-arjun",
+                "--require-validate",
+                "--blender-exe",
+                str(custom_blender),
+                "--plugin-dir",
+                str(custom_plugin),
+            ]
+        )
     assert rc == 0
     cfg, kwargs = run_mock.call_args.args[0], run_mock.call_args.kwargs
     assert kwargs["dry_run"] is True
     assert cfg.prune_old_blender is False
     assert cfg.include_arjun is False
-    assert cfg.skip_validate is True
+    assert cfg.skip_validate is False
+    assert cfg.require_validate is True
+    assert cfg.blender_candidates == [custom_blender]
+    assert cfg.plugin_dir == custom_plugin
