@@ -1,0 +1,53 @@
+[build-system]
+requires = ["uv_build>=0.8.0,<1.0.0"]
+build-backend = "uv_build"
+
+[project]
+name = "blender-agy"
+version = "2.0.0"
+description = "One-command cross-platform installer and updater for Antigravity's Blender Studio plugin (mcp-for-blender + EL4CTEO/blender-skills + curated arjun988/blender-skills)."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Cong Truong" }]
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["antigravity", "blender", "mcp", "skills", "ai-agent"]
+classifiers = [
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+
+[project.urls]
+Homepage = "https://github.com/congtruongwr/blender-agy"
+Repository = "https://github.com/congtruongwr/blender-agy"
+
+[project.scripts]
+update-blender-agy = "blender_agy.cli:main"
+blender-agy = "blender_agy.cli:main"
+
+[dependency-groups]
+dev = [{ include-group = "lint" }, { include-group = "test" }]
+lint = ["ruff>=0.11.0", "ty>=0.0.1a1"]
+test = ["pytest>=8.3.0", "pytest-cov>=6.0.0"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "S"]
+ignore = ["S603", "S607"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S108"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--cov=blender_agy", "--cov-report=term-missing"]
+
+[tool.ty.environment]
+python-version = "3.11"
