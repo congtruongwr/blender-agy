@@ -346,9 +346,9 @@ def _pull_or_clone_repo(
 ) -> tuple[bool, str]:
     git = str(git_bin)
     if (repo_dir / ".git").exists():
-        # Fetch + reset avoids wedging on shallow force-pushes or detached HEAD,
-        # while still failing closed on network/remote errors before touching HEAD.
-        res = run_cmd([git, "-C", str(repo_dir), "fetch", "--depth", "1", "origin"])
+        # Fetch remote default branch (HEAD) explicitly so detached HEAD on multi-branch
+        # clones never resets to an arbitrary alphabetical branch in FETCH_HEAD.
+        res = run_cmd([git, "-C", str(repo_dir), "fetch", "--depth", "1", "origin", "HEAD"])
         if res.returncode != 0:
             return False, f"`git fetch` failed in {repo_dir}:\n{res.combined}"
         res_reset = run_cmd([git, "-C", str(repo_dir), "reset", "--hard", "FETCH_HEAD"])

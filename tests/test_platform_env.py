@@ -90,6 +90,7 @@ def test_default_blender_globs_cover_windows_per_user_and_empty_env(tmp_path: Pa
     joined = "\n".join(win_globs)
     assert "Blender Foundation" in joined
     assert "Steam" in joined
+    assert str(tmp_path / "AppData" / "Local" / "Programs" / "Blender Foundation") in joined
     assert str(tmp_path / "AppData" / "Local" / "Blender Foundation") in joined
     assert all(not g.startswith("Blender Foundation") for g in win_globs)
 
@@ -183,3 +184,11 @@ def test_resolve_executable_prefers_absolute_path_ignores_cwd_and_falls_back(
 
     # Missing binary returns None instead of fabricating a nonexistent path
     assert pe.resolve_executable("agy", system="Darwin", home=home, env={"PATH": ""}) is None
+
+    # Windows quoted PATH & PATHEXT resolution (and ignores CWD even if uvx.exe sits there)
+    win_bin = tmp_path / "win bin"
+    win_bin.mkdir()
+    win_uvx = win_bin / "uvx.exe"
+    win_uvx.write_text("exe", encoding="utf-8")
+    win_env = {"PATH": f'.;"{win_bin}"', "PATHEXT": ".EXE;.CMD"}
+    assert pe.resolve_executable("uvx", system="Windows", home=home, env=win_env) == win_uvx

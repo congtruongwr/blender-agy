@@ -381,6 +381,10 @@ def test_run_update_live_happy_path_handles_stderr_noise_and_rechecks_running(
     assert (addons_dir / "unrelated.py.bak").is_file()
     assert "BLENDER_USER_ADDONS" not in install_envs[0]
     assert not any(len(c) >= 3 and c[1:3] == ["cache", "clean"] for c in called_cmds)
+    # Multi-branch clones MUST fetch explicit remote default branch `HEAD`
+    fetch_cmds = [c for c in called_cmds if "fetch" in c]
+    assert len(fetch_cmds) == 2
+    assert all(c[-2:] == ["origin", "HEAD"] for c in fetch_cmds)
     assert (plugin / "plugin.json").is_file()
     assert (plugin / "mcp_config.json").is_file()
     assert (plugin / "rules" / "AGENTS.md").is_file()

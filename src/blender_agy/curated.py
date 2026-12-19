@@ -45,7 +45,7 @@ ART_DIRECTION_TOPICS: tuple[tuple[str, str], ...] = (
 )
 
 _FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n*", re.DOTALL)
-_MESHY_RE = re.compile(r"\bmeshy\b|meshy-3d|meshy_api_key", re.IGNORECASE)
+_MESHY_RE = re.compile(r"meshy", re.IGNORECASE)
 
 
 def is_reparse_or_symlink(path: Path) -> bool:

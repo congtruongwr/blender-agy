@@ -63,16 +63,35 @@ def default_plugin_dir(*, home: Path | None = None) -> Path:
     return user_home / ".gemini" / "config" / "plugins" / "blender-studio"
 
 
-def _sanitized_path_env(environ: Mapping[str, str], *, sys_name: str) -> str:
+def _sanitized_path_dirs(environ: Mapping[str, str], *, sys_name: str) -> list[Path]:
     raw = environ.get("PATH") or ""
     sep = ";" if sys_name == "Windows" else os.pathsep
-    # Exclude empty/relative CWD entries to prevent CWD hijacking (especially on Windows)
-    parts = [
-        p
-        for p in raw.split(sep)
-        if p and p.strip() not in (".", "./", ".\\") and Path(p).is_absolute()
-    ]
-    return sep.join(parts)
+    dirs: list[Path] = []
+    for item in raw.split(sep):
+        cleaned = item.strip().strip('"').strip()
+        if not cleaned or cleaned in (".", "./", ".\\"):
+            continue
+        p = Path(cleaned)
+        # Accept POSIX absolute paths and Windows drive/UNC paths across host OSes
+        is_win_abs = sys_name == "Windows" and (
+            (len(cleaned) >= 3 and cleaned[1] == ":" and cleaned[2] in ("\\", "/"))
+            or cleaned.startswith("\\\\")
+        )
+        if p.is_absolute() or is_win_abs:
+            dirs.append(p)
+    return dirs
+
+
+def _candidate_names(name: str, *, sys_name: str, environ: Mapping[str, str]) -> tuple[str, ...]:
+    if sys_name != "Windows":
+        return (name,)
+    if Path(name).suffix:
+        return (name,)
+    raw_exts = environ.get("PATHEXT") or ".EXE;.CMD;.BAT;.COM"
+    exts = [e.strip().lower() for e in raw_exts.split(";") if e.strip().startswith(".")]
+    if not exts:
+        exts = [".exe", ".cmd", ".bat", ".com"]
+    return tuple(f"{name}{ext}" for ext in exts)
 
 
 def resolve_executable(
@@ -82,24 +101,26 @@ def resolve_executable(
     home: Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Path | None:
-    """Resolve an executable to an absolute path (preserving symlink argv[0]), or None."""
+    """Resolve an executable to an absolute path (preserving symlink argv[0]), or None.
+
+    Iterates sanitized absolute PATH entries directly (never searching CWD implicitly on Windows),
+    then falls back to `~/.local/bin` and `~/.cargo/bin`.
+    """
     sys_name = system or current_system()
     user_home = home or Path.home()
     environ = os.environ if env is None else env
-    filename = f"{name}.exe" if sys_name == "Windows" and not name.endswith(".exe") else name
+    names = _candidate_names(name, sys_name=sys_name, environ=environ)
 
-    # 1. Active PATH (sanitized to absolute dirs so Windows CWD cannot hijack)
-    path_str = _sanitized_path_env(environ, sys_name=sys_name)
-    if path_str:
-        found = shutil.which(filename, path=path_str) or shutil.which(name, path=path_str)
-        if found:
-            return Path(os.path.abspath(found))
-
-    # 2. Common user tool install directories (~/.local/bin, ~/.cargo/bin)
-    for directory in (user_home / ".local" / "bin", user_home / ".cargo" / "bin"):
-        candidate = directory / filename
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return Path(os.path.abspath(str(candidate)))
+    search_dirs = [
+        *_sanitized_path_dirs(environ, sys_name=sys_name),
+        user_home / ".local" / "bin",
+        user_home / ".cargo" / "bin",
+    ]
+    for directory in search_dirs:
+        for candidate_name in names:
+            candidate = directory / candidate_name
+            if candidate.is_file() and (sys_name == "Windows" or os.access(candidate, os.X_OK)):
+                return Path(os.path.abspath(str(candidate)))
 
     return None
 
@@ -124,6 +145,7 @@ def _default_blender_globs(
         return (
             str(Path(prog_files) / "Blender Foundation" / "Blender*" / "blender.exe"),
             str(Path(prog_x86) / "Blender Foundation" / "Blender*" / "blender.exe"),
+            str(Path(local_app) / "Programs" / "Blender Foundation" / "Blender*" / "blender.exe"),
             str(Path(local_app) / "Blender Foundation" / "Blender*" / "blender.exe"),
             str(Path(local_app) / "Programs" / "Blender*" / "blender.exe"),
             str(Path(prog_x86) / "Steam" / "steamapps" / "common" / "Blender" / "blender.exe"),
