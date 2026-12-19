@@ -9,7 +9,8 @@ from pathlib import Path
 from blender_agy import __version__
 
 REPO_URL = "https://github.com/congtruongwr/blender-agy"
-ONE_LINE_UPGRADE_CMD = f"uvx --refresh --from git+{REPO_URL}.git update-blender-agy"
+ARCHIVE_URL = f"{REPO_URL}/archive/refs/heads/main.tar.gz"
+ONE_LINE_UPGRADE_CMD = f"uvx --refresh --from {ARCHIVE_URL} update-blender-agy"
 MCP_PACKAGE = "mcp-for-blender"
 DEFAULT_BLENDER_HOST = "localhost"
 DEFAULT_BLENDER_PORT = "9876"

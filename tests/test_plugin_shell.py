@@ -52,7 +52,8 @@ def test_bootstrap_plugin_shell_creates_valid_manifest_dynamic_uvx_and_assets(
     rules = (plugin_dir / "rules" / "AGENTS.md").read_text(encoding="utf-8")
     assert "blender-reference-match" in rules
     assert "blender-art-direction" in rules
-    assert "congtruongwr/blender-agy" in rules
+    assert "congtruongwr/blender-agy/archive/refs/heads/main.tar.gz" in rules
+    assert "git+https://github.com/congtruongwr/blender-agy.git" not in rules
     assert "meshy" not in rules.lower()
 
     readme = (plugin_dir / "README.md").read_text(encoding="utf-8")

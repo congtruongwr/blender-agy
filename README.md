@@ -15,13 +15,13 @@ One-command, cross-platform installer and full-stack updater for Antigravity's *
 Requires [`uv`](https://docs.astral.sh/uv/getting-started/installation/), `git`, and Blender installed:
 
 ```bash
-uvx --refresh --from git+https://github.com/congtruongwr/blender-agy.git update-blender-agy
+uvx --refresh --from https://github.com/congtruongwr/blender-agy/archive/refs/heads/main.tar.gz update-blender-agy
 ```
 
 Preview without modifying anything:
 
 ```bash
-uvx --refresh --from git+https://github.com/congtruongwr/blender-agy.git update-blender-agy --dry-run
+uvx --refresh --from https://github.com/congtruongwr/blender-agy/archive/refs/heads/main.tar.gz update-blender-agy --dry-run
 ```
 
 ### Optional: Install Local Shortcut Command
@@ -29,7 +29,7 @@ uvx --refresh --from git+https://github.com/congtruongwr/blender-agy.git update-
 Once installed globally as a `uv` tool, you can run `update-blender-agy` directly:
 
 ```bash
-uv tool install --upgrade --force git+https://github.com/congtruongwr/blender-agy.git
+uv tool install --upgrade --force https://github.com/congtruongwr/blender-agy/archive/refs/heads/main.tar.gz
 update-blender-agy
 ```
 
